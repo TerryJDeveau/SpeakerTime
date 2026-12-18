@@ -1440,24 +1440,40 @@ def join_link(browser, errors: list[str]) -> None:
     ok("a link opened in the browser hosting that session, its host's page open: a viewer", "You are the host." in main_text(host))
     own.close()
 
-    # A session not yet created: it waits, and joins by itself; Cancel takes it out of the address.
+    # A session not running (Terry, 2026-12-18, v1.21; until then the link waited): the start screen, its ID in the box,
+    # the session out of the address and the switch kept. Create New Session there hosts it; Connect to Session waits
+    # for it and joins by itself once it is created.
+    opener = opened("?session=OSCAR&silent")
+    button(opener, "Create New Session").wait_for(timeout=10000)
+    opener.wait_for_timeout(1500)
+    seen = [id_box(opener).input_value(), "OSCAR is not running now" in main_text(opener), "connection pending" in main_text(opener)]
+    ok("a link to a session not running: the start screen, its ID in the box, saying so", seen == ["OSCAR", True, False], seen)
+    settled(lambda: "session=" in opener.url, False, 3.0)
+    ok("and the session out of the address, the switch kept", "session=" not in opener.url and "silent" in opener.url, opener.url)
     waiting = opened("?session=OSCAR")
+    button(waiting, "Connect to Session").wait_for(timeout=10000)
+    waiting.wait_for_timeout(1500)
+    button(waiting, "Connect to Session").click()
     waiting.get_by_text("Please wait, connection pending").wait_for(timeout=10000)
-    ok("a link to a session not yet created: waiting for it", True)
-    creator = opened("")
-    creator.locator('[data-testid="stApp"]').wait_for()
-    creator.wait_for_timeout(1500)
-    id_box(creator).fill("OSCAR")
-    button(creator, "Create New Session").click()
+    ok("Connect to Session there: waiting for it", True)
+    button(opener, "Create New Session").click()
+    opener.get_by_text("You are the host.").wait_for(timeout=8000)
+    ok("Create New Session on the page the link opened: its host, silent", _SILENT_TEXT in main_text(opener), main_text(opener)[:80])
     waiting.get_by_text("You are viewing it.").wait_for(timeout=5000)
-    ok("once it is created: joined by itself", True)
-    creator.context.close()
-    waiting.context.close()
+    ok("the page waiting for it: joined by itself", True)
+    later = opened("?session=OSCAR")
+    later.get_by_text("You are viewing it.").wait_for(timeout=10000)
+    ok("the link once the session runs: connected, as a viewer", True)
+    for page in (opener, waiting, later):
+        page.context.close()
     cancelled = opened("?session=PAPA")
+    button(cancelled, "Connect to Session").wait_for(timeout=10000)
+    cancelled.wait_for_timeout(1500)
+    button(cancelled, "Connect to Session").click()
     button(cancelled, "Cancel").click(timeout=10000)
     button(cancelled, "Connect to Session").wait_for()
-    settled(lambda: "session=" in cancelled.url, False, 3.0)
-    ok("Cancel: the session out of the address", "session=" not in cancelled.url, cancelled.url)
+    seen = [id_box(cancelled).input_value(), "session=" in cancelled.url]
+    ok("Cancel then: the start screen, the ID in the box, the address without it", seen == ["PAPA", False], seen)
     cancelled.context.close()
     host.context.close()
 
@@ -1817,7 +1833,8 @@ def frame_minimum_and_recovery(browser, errors: list[str]) -> None:
     small.context.close()
 
     # The way the floor was seen: a page waiting on a link, connecting when its session is created. Here with an empty
-    # cache, a slowed network and slowed scripts, the page that creates the session in front.
+    # cache, a slowed network and slowed scripts, the page that creates the session in front. From v1.21 a link to a
+    # session not running leaves the page on the start screen, the ID in the box, and Connect to Session waits.
     for attempt, sid in enumerate(("VICTOR", "WHISKEY"), 1):
         context = sized(1024, 768)
         waiting_page = context.new_page()
@@ -1827,6 +1844,9 @@ def frame_minimum_and_recovery(browser, errors: list[str]) -> None:
         cdp.send("Network.emulateNetworkConditions", {"offline": False, "latency": 200, "downloadThroughput": 500 * 1024, "uploadThroughput": 500 * 1024})
         cdp.send("Emulation.setCPUThrottlingRate", {"rate": 6})
         waiting_page.goto(profile_url + f"?session={sid}")
+        button(waiting_page, "Connect to Session").wait_for(timeout=40000)
+        waiting_page.wait_for_timeout(1500)
+        button(waiting_page, "Connect to Session").click()
         waiting_page.get_by_text("Please wait, connection pending").wait_for(timeout=40000)
         creator = connected(sized(1024, 768), sid, True)
         creator.bring_to_front()

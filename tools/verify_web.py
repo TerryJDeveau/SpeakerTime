@@ -22,7 +22,8 @@ sys.path.insert(0, str(ROOT))
 # session of an earlier run of the app (item 11).
 REMEMBERED = Path(tempfile.mkdtemp()) / "remembered.json"
 REMEMBERED.write_text(json.dumps({"LASTWEEK": {"limit": 7.5, "warning": 1.0, "colours": {"elapsed": "black", "remaining": "black"},
-                                               "theme": "light", "host_mode": "minutes"}}), encoding="utf-8")
+                                               "theme": "light", "host_mode": "minutes"},
+                                  "MONDAYS": {"limit": 12.0}}), encoding="utf-8")
 os.environ["SPEAKERTIME_REMEMBER"] = str(REMEMBERED)
 
 from streamlit.testing.v1 import AppTest  # noqa: E402
@@ -262,10 +263,32 @@ def main() -> int:
     button(l7, "Leave Session").click().run()
     check("Leave Session then: the session out of the address, the switch kept",
           ("session" in l7.query_params, l7.query_params.get("silent")), (False, ["1"]))
-    l2 = linked({"session": "not yet"}, sent(browser="browserK2"))
-    check("a link to a session not yet created: waiting for it", "Please wait, connection pending" in texts(l2), True)
-    button(l2, "Cancel").click().run()
-    check("Cancel takes it out of the address too", ("session" in l2.query_params, l2.text_input(key=web._BOX).value), (False, "NOTYET"))
+    # A link to a session not running (Terry, 2026-12-18, v1.21; it waited until then): the start screen, its ID in the
+    # box, the session out of the address, so that whoever opened it can create it and host it, or connect and wait.
+    l2 = linked({"session": "not yet", "silent": "1"}, sent(browser="browserK2"))
+    check("a link to a session not running: the start screen, its ID in the box",
+          ([b_.label for b_ in l2.button], l2.text_input(key=web._BOX).value, "Please wait, connection pending" in texts(l2)),
+          (["Create New Session", "Connect to Session"], "NOTYET", False))
+    check("and the session out of the address, the switch kept", ("session" in l2.query_params, "silent" in l2.query_params), (False, True))
+    check("and says what each button does then", [x.value for x in l2.info], [web._not_running_text("NOTYET")])
+    button(l2, "Create New Session").click().run()
+    check("Create New Session then: its host, silent", (l2.session_state[web._SID], "You are the host." in texts(l2), web._SILENT_TEXT in texts(l2)),
+          ("NOTYET", True, True))
+    l8 = linked({"session": "notyet"}, sent(browser="browserK8"))
+    check("the same link once the session runs: viewing it", (l8.session_state[web._SID], "You are viewing it." in texts(l8)), ("NOTYET", True))
+    l9 = linked({"session": "later"}, sent(browser="browserK9"))
+    button(l9, "Connect to Session").click().run()
+    check("Connect to Session from there: waiting for it, as before", "Please wait, connection pending" in texts(l9), True)
+    button(l9, "Cancel").click().run()
+    check("Cancel then: the start screen, the ID in the box", ([b_.label for b_ in l9.button], l9.text_input(key=web._BOX).value),
+          (["Create New Session", "Connect to Session"], "LATER"))
+    # Terry's case: a session used before, its settings remembered, not running since the app slept.
+    l10 = linked({"session": "mondays"}, sent(browser="browserK10"))
+    check("a link to a remembered session not running: the start screen too", (l10.text_input(key=web._BOX).value, [x.value for x in l10.info]),
+          ("MONDAYS", [web._not_running_text("MONDAYS")]))
+    button(l10, "Create New Session").click().run()
+    check("Create New Session then: its host, from its settings of last time",
+          ("You are the host." in texts(l10), "its settings of last time" in texts(l10), REGISTRY.shown("MONDAYS").limit), (True, True, 12.0))
     l3 = linked({"session": "%%%"}, sent(browser="browserK3"))
     check("a link with nothing usable: refused, on the start screen", any("can be part of a session ID" in x.value for x in l3.error), True)
     l4 = linked({"session": "x" * 100}, sent(browser="browserK4"))

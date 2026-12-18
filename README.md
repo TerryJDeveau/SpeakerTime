@@ -120,12 +120,17 @@ back.
 
 **A link that connects by itself** (v1.15): send a speaker
 `https://speakertime.streamlit.app/?session=ROOM5`, and the page opened from it
-joins that session with nothing typed, or waits for it to be created. Add
+joins that session with nothing typed. If the session is not running (not
+created yet, or ended because the app restarted or went to sleep), the page
+opens at the start screen with the ID in the box (v1.21; until then it
+waited): **Create New Session** starts the session with you as its host, and
+**Connect to Session** waits for its host to start it. Add
 `&silent` (or `?silent`) to keep it quiet. It takes the host's role only if that browser holds
 the session's host key and no other page is hosting it. A browser lets a page
 sound only once it has been clicked, so a speaker who wants the buzzer clicks
 once on the page, as its note says. **Leave Session** and **Cancel** take the
-session out of the address, so that a reload does not go back.
+session out of the address, so that a reload does not go back, and so does a
+link to a session that is not running.
 
 **Copy Link** (v1.16), on the host's row beside **Leave Session**, puts that
 link on the clipboard. It holds the session and nothing else, so a host's own
