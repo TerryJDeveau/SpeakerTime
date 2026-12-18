@@ -203,6 +203,14 @@ def session_checks() -> None:
     connected.discard("A4")
     reg.leave("TALK1", "A4")
     check("hostless after leave", reg.check_in("TALK1", "B", None).shown.hosted, False)
+    # Terry, 2026-12-18: the host who left by Leave Session, back with its old token while nobody hosts: a viewer, not
+    # the host by itself (Leave gives the session a new token); the role is for its own Yes.
+    connected.add("A6")
+    checked = reg.join("TALK1", "A6", token_a)
+    check("the host who left, back with its token: a viewer, the session still hostless", (checked.role, checked.shown.hosted), (VIEWER, False))
+    check("nor by a check-in with it", reg.check_in("TALK1", "A6", token_a).role, VIEWER)
+    reg.leave("TALK1", "A6")
+    connected.discard("A6")
     token_b = reg.assume_host("TALK1", "B")
     check("B hosts, new token", (reg.check_in("TALK1", "B", None).role, token_b != token_a), (HOST, True))
     # Another viewer saying Yes after B: refused.

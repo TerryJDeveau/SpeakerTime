@@ -298,6 +298,29 @@ def main() -> int:
     l6 = linked({"session": "second"}, sent(tab=sid, browser="browserK6"))
     check("a link to another session than the tab's: the link's", l6.session_state[web._SID], "SECOND")
 
+    # Leave Session gives up the host's key (Terry, 2026-12-18): back by Connect to Session with nobody hosting, a viewer
+    # offered the role, and only Yes makes the host; another page holding the old key from the cookie is a viewer too.
+    g1 = page(sent(browser="browserG1"))
+    g1.text_input(key=web._BOX).input("give up").run()
+    button(g1, "Create New Session").click().run()
+    old_key = g1.session_state[web._TOKENS].get("GIVEUP")
+    check("hosting first, with a key", ("You are the host." in texts(g1), bool(old_key)), (True, True))
+    button(g1, "Leave Session").click().run()
+    check("Leave Session forgets the host's key, in the page and for the cookie",
+          ("GIVEUP" in g1.session_state[web._TOKENS], g1.session_state[web._COOKIE_OP]["forget_host"]), (False, "GIVEUP"))
+    button(g1, "Connect to Session").click().run()
+    check("back by Connect to Session, nobody hosting: a viewer, offered the role",
+          ("You are viewing it." in texts(g1), "Assume Host Role?" in texts(g1)), (True, True))
+    g2 = page(sent(cookies={web.HOSTS_COOKIE: {"GIVEUP": old_key}}, browser="browserG2"))
+    g2.text_input(key=web._BOX).input("giveup").run()
+    button(g2, "Connect to Session").click().run()
+    check("another page holding the old key: a viewer too", "You are viewing it." in texts(g2), True)
+    button(g1, "Yes").click().run()
+    check("the old host's own Yes: the host again", "You are the host." in texts(g1), True)
+    button(g1, "Leave Session").click().run()
+    check("Leave Session again: the session out of the recent list and its key forgotten",
+          (g1.session_state[web._COOKIE_OP]["drop"], g1.session_state[web._COOKIE_OP]["forget_host"]), ("GIVEUP", "GIVEUP"))
+
     # The host's row and the Warning Colour (Terry, 2026-11-04). AppTest has no layout, so verify_browser has where they stand.
     h1 = page(sent(browser="browserL1"))
     h1.text_input(key=web._BOX).set_value("row check").run()

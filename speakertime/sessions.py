@@ -719,7 +719,13 @@ class Registry:
             return session.token
 
     def leave(self, sid: str, page: str) -> None:
-        """Leave Session: the page is no longer the host or a viewer. A host's session runs on without one."""
+        """Leave Session: the page is no longer the host or a viewer. A host's session runs on without one.
+
+        A host who leaves gives up the role for good (Terry, 2026-12-18): the
+        session gets a new token, so no copy of the old one, in a cookie or in
+        another tab's memory, makes anyone its host by itself again. Coming
+        back, the old host is a viewer offered Assume Host Role like any other.
+        """
         with self._lock:
             session = self._sessions.get(sid)
             if session is None:
@@ -728,6 +734,7 @@ class Registry:
             session.browsers.pop(page, None)
             if session.host == page:
                 session.host = None
+                session.token = _new_token()
                 session.buzz_until = 0.0
                 session.version += 1
 
