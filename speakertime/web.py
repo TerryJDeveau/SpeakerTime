@@ -5,8 +5,8 @@ Four screens, one at a time:
   when a new window cannot tell which of several sessions to go back to, a
   Rejoin button for each);
 - pending: "Please wait, connection pending", with a spinner and Cancel, while
-  the session connected to has not been created yet (the page joins it by
-  itself once it is);
+  the session connected to (Connect to Session, or a reloaded viewer's tab) has
+  not been created yet (the page joins it by itself once it is);
 - host: the two timers and the Time Limit, with Start, Stop and Reset, and a
   slider beside each timer setting its size for everyone;
 - viewer: the two timers and the Time Limit, as the host runs them.
@@ -66,10 +66,16 @@ session without leaving a maximized window on a single monitor (``_PIP_HTML``,
 A link that connects by itself (Terry, 2026-11-03, v1.15)
 ---------------------------------------------------------
 A page whose address says ``?session=ROOM5`` connects as Connect to Session
-does, at the visit's start (``session_asked``). With ``?silent`` too, the two
+does, at the visit's start (``session_asked``), when that session is running.
+When it is not (never created, or gone with a restart or the app's sleep), the
+page stays on the start screen with the ID in the box, so that whoever opened
+it can create the session and host it, or connect and wait for it (Terry,
+2026-12-18, v1.21; until then the page waited, and a host's own link waited
+for its host). With ``?silent`` too, the two
 are joined by ``&``, or by a second ``?``, which a browser does not divide at
 (``_switches``; Terry, 2026-11-05). Leave Session and Cancel take the session
-out of the address, so that a reload does not go back. The host's Copy Link
+out of the address, so that a reload does not go back, and so does a link to a
+session not running. The host's Copy Link
 (Terry, 2026-11-04, v1.16) puts that address on the clipboard, from the page's
 script (``copyLink``), never with this page's ``?silent``.
 
@@ -2014,6 +2020,12 @@ def _forget_link() -> None:
     st.query_params.from_dict({name: value for name, value in _switches(st.query_params) if not _is_switch(name, _SESSION_SWITCH)})
 
 
+def _not_running_text(sid: str) -> str:
+    """The start screen's notice for a link to session ``sid``, which is not running (Terry, 2026-12-18)."""
+    return (f"Session {sid} is not running now. Create New Session starts it, with you as its host, "
+            "or Connect to Session waits for its host to start it.")
+
+
 def _notify(kind: str, text: str) -> None:
     st.session_state[_NOTICE] = (kind, text)
 
@@ -2144,12 +2156,20 @@ def _start_visit() -> None:
     _tokens().update(heard.hosts)
     state[_BROWSER] = heard.browser
     state[_TAB] = heard.tabid
-    # A link naming a session connects as Connect to Session does: joining it, or waiting for it to be created, as
-    # host only if this browser holds its token and no other page hosts it. A reload of a tab already in that session
-    # goes on below, and says so.
+    # A link naming a running session connects as Connect to Session does, as host only if this browser holds its
+    # token and no other page hosts it. One naming a session not running (never created, or gone with a restart or the
+    # app's sleep) leaves the page on the start screen with the ID in the box, so that whoever opened it can create the
+    # session and host it, or connect and wait for it (Terry, 2026-12-18; until v1.21 the page waited). A reload of a
+    # tab already in that session goes on below, and says so.
     link = session_asked(st.query_params)
     if link is not None and ids.normalized(link) != heard.tab:
         state[_BOX] = link[:ids.MAX_TYPED]  # as much as the box takes: a longer ID is refused, as it would be if typed
+        sid = ids.normalized(state[_BOX])
+        if sid and ids.problem(sid) is None and not REGISTRY.exists(sid):
+            state[_BOX] = sid
+            _forget_link()  # as Cancel does: the page is in no session, so a reload is not to go back to it
+            _notify("info", _not_running_text(sid))
+            return
         _connect()
         return
     if heard.tab is not None:
