@@ -156,7 +156,12 @@ With several, it offers a **Rejoin** button for each. One browser can host
 several sessions, view several, or both, each in a window of its own; a
 host and a viewer of the same session can be two tabs of one browser (handy
 for trying it out): only the host's own tab is the host again after a reload.
-**Leave Session**, black on orange (v1.19), forgets the session.
+**Leave Session**, black on orange (v1.19), forgets the session. A host who
+presses it gives up the role for good (v1.22): coming back to the session later,
+by Connect to Session, a link or a new window, makes that browser a viewer, and
+with nobody hosting it is offered **Assume Host Role?** like any viewer, so the
+role comes back only by its own **Yes**. A host whose connection drops, or who
+reloads, is still the host again by itself.
 
 **A session used before**: a session nobody has open goes six hours later
 (or when the app restarts), but its settings are kept: **Create New

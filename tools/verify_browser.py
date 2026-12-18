@@ -375,6 +375,24 @@ def run(url: str, launch: dict, shots: Path | None) -> None:
         b.wait_for_timeout(1500)
         ok("after Leave Session a reload does not reconnect", "Reconnected" not in main_text(b))
 
+        # 9b. Leave Session gives up the host's key (Terry, 2026-12-18): the host's cookie no longer holds it, and back by
+        # Connect to Session with nobody hosting, the old host is a viewer offered the role; only its own Yes makes it host.
+        held = lambda: c.evaluate("decodeURIComponent((document.cookie.match(/(?:^|; )speakertime_hosts=([^;]*)/) || [, ''])[1])")
+        ok("the host's cookie holds the session's key while hosting", "TALK1" in held(), held())
+        button(c, "Leave Session").click()
+        button(c, "Connect to Session").wait_for()
+        seen = settled(lambda: "TALK1" in held(), False, 3.0)
+        ok("Leave Session: the host's cookie no longer holds it", seen is False, held())
+        c.wait_for_timeout(1500)
+        id_box(c).fill("TALK1")
+        button(c, "Connect to Session").click()
+        c.get_by_text("You are viewing it.").wait_for(timeout=8000)
+        button(c, "Yes").wait_for(timeout=8000)
+        ok("back by Connect to Session, nobody hosting: a viewer, offered the role", "You are the host." not in main_text(c))
+        button(c, "Yes").click()
+        c.get_by_text("You are the host.").wait_for(timeout=8000)
+        ok("its own Yes: the host again, its cookie holding the new key", "TALK1" in held(), held())
+
         # 10. The pop-out: a window of its own, ticking, following a Stop.
         button(c, "Start").click()
         c.wait_for_timeout(1200)

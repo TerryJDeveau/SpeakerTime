@@ -105,7 +105,8 @@ What the browser keeps
 Three cookies and three notes per tab:
 - ``speakertime_recent``: the sessions this browser was in, most recent first;
 - ``speakertime_hosts``: the host's token of each session hosted from it (the
-  last ``_HOSTS_KEPT``);
+  last ``_HOSTS_KEPT``); Leave Session forgets the session's (Terry,
+  2026-12-18), and the server gives the session a new one when its host leaves;
 - ``speakertime_browser``: a random id, so that the server can tell this
   browser's own windows from others' (``sessions.Registry.candidates``);
 - the tab's own session, in its ``sessionStorage`` (``speakertime_tab``):
@@ -1824,15 +1825,19 @@ export default function (component) {{
       delete dayNight[data.drop];  // the session forgotten: its Day or Night too
       write(DAYNIGHT, Object.keys(dayNight).length ? encodeURIComponent(JSON.stringify(dayNight)) : null);
     }}
-    if (data.host !== null) {{
+    if (data.host !== null || data.forget_host) {{
       let hosts = readJson(HOSTS);
       if (typeof hosts !== "object" || hosts === null || Array.isArray(hosts)) hosts = {{}};
-      const [sid, token] = data.host;
-      delete hosts[sid];  // and added again, as the most recent
-      hosts[sid] = token;
+      // Leave Session gives up the host's key (Terry, 2026-12-18): a return is then a viewer's, offered the role.
+      if (data.forget_host) delete hosts[data.forget_host];
+      if (data.host !== null) {{
+        const [sid, token] = data.host;
+        delete hosts[sid];  // and added again, as the most recent
+        hosts[sid] = token;
+      }}
       const sids = Object.keys(hosts);
       while (sids.length > HOSTS_KEPT) delete hosts[sids.shift()];
-      write(HOSTS, encodeURIComponent(JSON.stringify(hosts)));
+      write(HOSTS, sids.length ? encodeURIComponent(JSON.stringify(hosts)) : null);
     }}
   }} catch (error) {{}}  // the browser keeps no cookies for this page: nothing to write
 }}
@@ -2031,11 +2036,12 @@ def _notify(kind: str, text: str) -> None:
 
 
 def _cookie_change(tab: str | None, first: str | None = None, drop: str | None = None,
-                   host: tuple[str, str] | None = None) -> None:
-    """Have the writer (``_WRITER_JS``) set the tab's session (None: none), put ``first`` first among the recent sessions, take ``drop`` out of them, and keep a host's token."""
+                   host: tuple[str, str] | None = None, forget_host: str | None = None) -> None:
+    """Have the writer (``_WRITER_JS``) set the tab's session (None: none), put ``first`` first among the recent sessions, take ``drop`` out of them, keep a host's token, and forget the token of session ``forget_host`` (Leave Session alone)."""
     before = st.session_state.get(_COOKIE_OP, {"n": 0})
     st.session_state[_COOKIE_OP] = {
         "n": before["n"] + 1, "tab": tab, "first": first, "drop": drop, "host": list(host) if host else None,
+        "forget_host": forget_host,
     }
 
 
@@ -2265,11 +2271,12 @@ def _leave() -> None:
     sid = st.session_state.get(_SID)
     if sid:
         REGISTRY.leave(sid, _page())
+        _tokens().pop(sid, None)  # the host's key given up with the session (Terry, 2026-12-18; sessions.Registry.leave)
         st.session_state[_BOX] = sid
         _notify("info", f"You left session {sid}.")
     st.session_state[_SCREEN] = START
     _forget_link()
-    _cookie_change(None, drop=sid)
+    _cookie_change(None, drop=sid, forget_host=sid)
 
 
 def _ended(sid: str) -> None:
@@ -2554,7 +2561,8 @@ def _show_notice() -> None:
 
 def _write_cookies() -> None:
     writer = st.components.v2.component("speakertime_cookies", js=_WRITER_JS)
-    op = st.session_state.get(_COOKIE_OP, {"n": 0, "tab": None, "first": None, "drop": None, "host": None})
+    op = {"forget_host": None,
+          **st.session_state.get(_COOKIE_OP, {"n": 0, "tab": None, "first": None, "drop": None, "host": None})}
     writer(key="cookies", data={**op, "seconds": _COOKIE_DAYS * 86400})
 
 
