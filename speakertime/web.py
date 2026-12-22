@@ -208,6 +208,7 @@ _PICKER = "warn_colours"  # the warning's colour buttons: their trigger, "pick"
 _PICKER_BOX = "warn_colours_box"  # their label and them
 _START_BUTTON = "start"   # the host's Start button, which reads Restart once the timer has run
 _STOP_BUTTON = "stop"     # the host's Stop button, coloured by _PAGE_STYLE as Start is
+_RESET_BUTTON = "reset"   # the host's Reset button
 _LEAVE_BUTTON = "leave"   # Leave Session, coloured by _PAGE_STYLE through Streamlit's class .st-key-leave
 _COPY_BUTTON = "copy_link"  # the host's Copy Link button, found by the page's script by this key (Streamlit's class .st-key-copy_link)
 _TOKENS = "tokens"        # the host's token of each session this browser hosted: {sid: token}
@@ -324,6 +325,19 @@ _FIT_LONGEST_MS = 10000
 # This replaces v1.7's column beside the timers in a wide, low pop-out.
 _PIP_FILL = 0.99
 """The share of the pop-out's width or height the scaled copy fills."""
+
+_CUT_AFTER_MS = 10_000
+"""The host's page says that it is cut off once it has heard nothing from the server for this long (Terry, 2026-12-22)."""
+
+_NOT_CONNECTED = "Not connected. Your changes will be sent when the connection returns."
+"""What it says then, in place of the count of viewers, bold and bright red (Terry, 2026-12-22)."""
+
+_KEPT_RESEND_MS = 2000
+_KEPT_RESEND_MOST_MS = 10_000
+"""The host's commands not yet confirmed are sent again after the first of these, then after twice as long, up to the second; at once when the server is heard again."""
+
+_BOX_WAIT_MS = 3000
+"""A Time Limit or warning typed goes to the server by Streamlit's own box; it is sent as a kept command only if it has not arrived within this."""
 
 _DRAW_MS = 100
 """The clock is drawn every 100 ms: a second's change shows within a tenth of a second."""
@@ -636,6 +650,12 @@ const BUZZ_TEXT = {json.dumps(_BUZZ_TEXT)};
 const BUZZ = {json.dumps(_BUZZ_SOUND)};
 const START = {json.dumps(_START)};
 const RESTART = {json.dumps(_RESTART)};
+const KEPT_RESEND_MS = {_KEPT_RESEND_MS};
+const KEPT_RESEND_MOST_MS = {_KEPT_RESEND_MOST_MS};
+const BOX_WAIT_MS = {_BOX_WAIT_MS};
+const CUT_AFTER_MS = {_CUT_AFTER_MS};
+const HOST_BUTTONS = {json.dumps({"start": f".st-key-{_START_BUTTON} button", "stop": f".st-key-{_STOP_BUTTON} button", "reset": f".st-key-{_RESET_BUTTON} button"})};
+const LEAVE_BUTTON = {json.dumps(f".st-key-{_LEAVE_BUTTON} button")};
 
 // Whole seconds as a clock shows them: "4:05", "1:02:03", a minus sign before
 // a negative time. As timer.clock_text.
@@ -698,14 +718,159 @@ const hub = () => (window.speakerTime ??= {{
   audio: null,      // the page's AudioContext, once it may sound (wake)
   tone: null,       // the buzzer while it sounds: {{ gain, oscillators }}
   dayNight: null,   // a viewer's Day/Night for the session: {{ sid, choice, shown, seen }} (dayNightOf)
+  queue: Math.random().toString(36).slice(2, 12) + Date.now().toString(36),  // the name of this page's own queue of commands
+  count: 0,         // the host's commands given on this page so far: each one's number
+  kept: [],         // those the server has not confirmed: {{ n, sid, reign, action, value, seconds, at, when, box, sent }} (command)
+  overlaid: false,  // base holds kept commands' effect, not only the server's word
+  keptSentAt: -Infinity,  // when they were last sent (performance.now())
+  keptSends: 0,     // how many times since the last one was given, or the server was heard again
+  offsets: [],      // the server's clock less this page's, in seconds, by the last readings
+  awakeAt: performance.now(),  // since when this page has been drawn without a gap (asleep, or hidden and slowed)
+  drawnAt: performance.now(),  // when it was last drawn
+  away: false,      // Streamlit has found its connection lost, and nothing has been heard since
+  leaving: false,   // Leave Session pressed while away: pressed again for the user on the return
+  skew: null,       // Date.now() less performance.now() at the last reading (wakeUp)
+
+  // A phone asleep stops performance.now(), by which the clock runs here, but
+  // not the time of day: what the two have come apart by since the last
+  // reading is how long it slept, and the clock and the kept commands go on by
+  // as much. So a Stop pressed on a phone just woken, still cut off, is timed right.
+  wakeUp() {{
+    const skew = Date.now() - performance.now();
+    const slept = this.skew === null ? 0 : skew - this.skew;
+    if (slept < 1000) return;
+    this.skew = skew;
+    if (this.base !== null) this.base.at -= slept;
+    for (const c of this.kept) c.at -= slept;
+    this.offsets = this.offsets.map((offset) => offset + slept / 1000);
+  }},
+
+  // What a reading says besides the timer: the server's clock, and which of
+  // the kept commands are done. One given to another session, or before the
+  // host's role went to someone else, is dropped.
+  heard(reading, at) {{
+    if (this.base === null || this.base.sid !== reading.sid || this.base.reign !== reading.reign) this.offsets = [];
+    this.offsets.push(reading.now - at / 1000);
+    if (this.offsets.length > 30) this.offsets.shift();
+    const done = reading.applied?.[this.queue] ?? 0;
+    this.kept = this.kept.filter((c) => c.n > done && c.sid === reading.sid && c.reign === reading.reign
+      && !(c.box && !c.sent && (reading[c.action] ?? null) === c.seconds));
+    if (this.kept.length === 0) this.keptSends = 0;
+    if (at - this.lastSync > 3000) {{
+      this.keptSentAt = -Infinity;
+      this.keptSends = 0;
+    }}
+    this.away = false;
+  }},
+
+  // The kept commands' effect on base, which is as the server has it at
+  // ``at``: back to when the first was given, then each in turn.
+  replay(at) {{
+    const b = this.base;
+    const timed = this.kept.filter((c) => HOST_BUTTONS[c.action] !== undefined);
+    if (timed.length > 0) {{
+      let t = Math.min(timed[0].at, at);
+      if (b.running) b.elapsed = Math.max(0, b.elapsed - (at - t) / 1000);
+      for (const c of timed) {{
+        if (b.running) b.elapsed += Math.max(0, c.at - t) / 1000;
+        t = Math.max(t, c.at);
+        b.running = c.action === "start";
+        if (c.action === "reset") b.elapsed = 0;
+      }}
+      if (b.running) b.elapsed += Math.max(0, at - t) / 1000;
+    }}
+    for (const c of this.kept) if (HOST_BUTTONS[c.action] === undefined) b[c.action] = c.seconds;
+  }},
+
+  // A command of the host's (Terry, 2026-12-22): "start", "stop" or "reset",
+  // or "limit" or "warning" with what was typed (``value``) and that in whole
+  // seconds, null for none (``seconds``). It takes effect on this page at once,
+  // and is kept, with the server's time at the press, until the server says
+  // that it is done: a page cannot tell that it is cut off until long after,
+  // and Streamlit throws away what is sent meanwhile. ``box``: the value goes
+  // by Streamlit's own box too, so it is sent only if that has not arrived.
+  command(action, value = null, seconds = null, box = false) {{
+    const b = this.base;
+    if (this.host !== true || b === null) return;
+    this.wakeUp();
+    const at = performance.now();
+    const elapsed = b.elapsed + (b.running ? (at - b.at) / 1000 : 0);
+    if (action === "start" && b.running) return;
+    if (action === "stop" && !b.running) return;
+    if (action === "reset" && !b.running && elapsed === 0) return;
+    if (box) this.kept = this.kept.filter((c) => c.action !== action || c.sent);
+    this.kept.push({{ n: ++this.count, sid: b.sid, reign: b.reign, action, value, seconds, at,
+                     when: at / 1000 + Math.max(...this.offsets), box, sent: false }});
+    if (HOST_BUTTONS[action] === undefined) b[action] = seconds;
+    else {{
+      b.elapsed = action === "reset" ? 0 : elapsed;
+      b.running = action === "start";
+      b.at = at;
+    }}
+    this.overlaid = true;
+    this.keptSends = 0;
+    if (!box) this.sendKept(at);
+  }},
+
+  // All the kept commands to the server, through the clock element's trigger: a whole run, since the page's boxes and
+  // buttons must agree with them.
+  sendKept(now) {{
+    this.keptSentAt = now;
+    this.keptSends++;
+    for (const c of this.kept) c.sent = true;
+    try {{
+      this.send?.("control", {{ queue: this.queue, at: Date.now(),
+                               kept: this.kept.map(({{ n, action, value, when }}) => ({{ n, action, value, when }})) }});
+    }} catch (error) {{}}  // the element that gave it is gone: sent again
+  }},
+
+  // Sent again while not confirmed: at every draw, the pop-out's included.
+  keepSending() {{
+    if (this.host !== true || this.kept.length === 0) return;
+    const now = performance.now();
+    if (!this.kept.some((c) => !c.box || now - c.at > BOX_WAIT_MS)) return;
+    const wait = Math.min(KEPT_RESEND_MOST_MS, KEPT_RESEND_MS * 2 ** Math.max(0, this.keptSends - 1));
+    if (now - this.keptSentAt > wait) this.sendKept(now);
+  }},
+
+  // The page's own Start, Stop and Reset, as drawBar does a pop-out's: Streamlit greys them all once it has lost the
+  // connection, and learns of a command only when the server has run. The label's text node alone is changed.
+  drawHost() {{
+    const b = this.base;
+    if (this.host !== true || b === null) return;
+    const off = {{ start: b.running, stop: !b.running, reset: !b.running && b.elapsed === 0 }};
+    for (const [name, place] of Object.entries(HOST_BUTTONS)) {{
+      const button = document.querySelector(place);
+      if (button === null) continue;
+      if (button.disabled !== off[name]) button.disabled = off[name];
+      if (name !== "start") continue;
+      const label = b.running || b.elapsed > 0 ? RESTART : START;
+      const text = button.querySelector("p")?.firstChild;
+      if (text && text.nodeValue !== label) text.nodeValue = label;
+    }}
+  }},
+
+  // Whether the host's page is to say that it is cut off. Not after a sleep, or while hidden and slowed by the browser,
+  // until it has been awake as long.
+  drawCut() {{
+    const now = performance.now();
+    if (now - this.drawnAt > 3000) this.awakeAt = now;
+    this.drawnAt = now;
+    const cut = this.host === true && now - Math.max(this.lastSync, this.awakeAt) > CUT_AFTER_MS;
+    document.documentElement.classList.toggle("speakertime-cut", cut);
+  }},
 
   // A check-in's reading (or the clock's own, as it is laid out). A Buzzer
   // that stopped by itself changes no version, so its state is taken from
   // every reading.
   update(reading) {{
+    this.wakeUp();
+    this.skew = Date.now() - performance.now();
     const at = performance.now();
+    this.heard(reading, at);
     const b = this.base;
-    if (b !== null && b.sid === reading.sid && b.version === reading.version) {{
+    const keeping = this.host === true && this.kept.length > 0;
+    if (!keeping && !this.overlaid && b !== null && b.sid === reading.sid && b.version === reading.version) {{
       const predicted = b.elapsed + (b.running ? (at - b.at) / 1000 : 0);
       if (Math.abs(predicted - reading.elapsed) <= RESYNC_S) {{
         b.buzz = reading.buzz === true;
@@ -716,7 +881,9 @@ const hub = () => (window.speakerTime ??= {{
     }}
     this.base = {{ sid: reading.sid, elapsed: reading.elapsed, running: reading.running, limit: reading.limit,
                   warning: reading.warning ?? null, version: reading.version, sizes: reading.sizes ?? {{}},
-                  look: reading.look ?? null, buzz: reading.buzz === true, at }};
+                  look: reading.look ?? null, buzz: reading.buzz === true, reign: reading.reign, at }};
+    this.overlaid = keeping;
+    if (keeping) this.replay(at);
     this.lastSync = at;
     this.buzzer(this.base.buzz);
   }},
@@ -734,6 +901,7 @@ const hub = () => (window.speakerTime ??= {{
   texts(mode) {{
     const b = this.base;
     if (b === null) return null;
+    this.wakeUp();
     const buzz = this.buzzHeld || b.buzz === true;
     const elapsed = b.elapsed + (b.running ? (performance.now() - b.at) / 1000 : 0);
     const shown = Math.max(0, Math.floor(elapsed));
@@ -1039,6 +1207,7 @@ const hub = () => (window.speakerTime ??= {{
       h.drawBar(doc);
       h.fitPip(win, doc);
       h.keepBuzz?.();
+      h.keepSending();
       const now = performance.now();
       if (h.kick !== null && now - h.lastSync > KICK_AFTER_MS && now - h.lastKick > KICK_AFTER_MS) {{
         h.lastKick = now;
@@ -1216,6 +1385,11 @@ const COPY_LABEL = {json.dumps(_COPY_LABEL)};
 const COPIED_LABEL = {json.dumps(_COPIED_LABEL)};
 const NOT_COPIED_LABEL = {json.dumps(_NOT_COPIED_LABEL)};
 const COPY_SHOWN_MS = {_COPY_SHOWN_MS};
+const LIMIT_BOX = {json.dumps(f".st-key-{_LIMIT_BOX}")};
+const WARN_BOX = {json.dumps(f".st-key-{_WARN_BOX}")};
+// What Streamlit greys on a page that has lost its connection, and this app never greys itself.
+const NEVER_GREYED = [LEAVE_BUTTON, COPY_BUTTON, LIMIT_BOX + " input", LIMIT_BOX + " button", WARN_BOX + " input", WARN_BOX + " button",
+                      ".st-key-assume_yes button"].join(", ");
 const FIT_SHARE = {_FIT_SHARE};
 const FIT_PANEL_PX = {_FIT_PANEL_PX};
 const FIT_TEXT = {_FIT_TEXT};
@@ -1348,8 +1522,15 @@ const fit = (h, root) => {{
 // The panel as it is now (h.clock, the element last laid out): drawn every
 // DRAW_MS by the page's one timer, with the pop button's label and note.
 const drawPanel = (h) => {{
+  h.drawCut();
+  h.keepSending();
+  if (h.leaving && !h.away && h.kept.length === 0) {{
+    h.leaving = false;
+    document.querySelector(LEAVE_BUTTON)?.click();
+  }}
   const root = h.clock;
   if (root === null || !root.isConnected) return;
+  h.drawHost();
   h.draw(root, h.pageMode);
   fit(h, root);
   lookElsewhere(h);
@@ -1367,6 +1548,78 @@ const drawPanel = (h) => {{
   const deaf = root.querySelector(".buzz-note");
   const hidden = h.host !== false || h.silent || h.mayPlay();
   if (deaf.hidden !== hidden) deaf.hidden = hidden;
+}};
+
+// Whole seconds as the server will read a box's text, minutes to a tenth, half up (timer.limit_minutes, limit_seconds):
+// null for blank, 0 or less, no limit.
+const boxSeconds = (text) => {{
+  const tenths = Math.round(Number(text) * 10 + 1e-6);
+  return text === "" || !(tenths > 0) ? null : tenths * 6;
+}};
+
+// The page's own controls on a page that may be cut off (Terry, 2026-12-22), nothing of it to be seen by anyone but the
+// host (drawCut). On the document, once, before Streamlit's own handlers, since its runs lay the elements out afresh:
+// - the host's Start, Stop and Reset are taken here, always, and never reach Streamlit (hub.command);
+// - a Time Limit or warning typed is kept as well as sent by its box, and so is a press of its - or + while cut off;
+// - what Streamlit greys when it finds its connection lost is put back before it is drawn, and its error box closed (the
+//   page's style hides it: left open, it would hold the keyboard and the page's scrolling);
+// - Leave Session pressed while cut off is pressed again on the return (drawPanel).
+const standFast = (h) => {{
+  const boxOf = (element) => (element.closest?.(LIMIT_BOX) ? "limit" : element.closest?.(WARN_BOX) ? "warning" : null);
+  document.addEventListener("click", (event) => {{
+    const target = event.target;
+    if (typeof target.closest !== "function") return;
+    if (h.host === true && h.base !== null) {{
+      for (const [action, place] of Object.entries(HOST_BUTTONS)) {{
+        if (!target.closest(place)) continue;
+        event.stopPropagation();
+        event.preventDefault();
+        h.leaving = false;
+        h.command(action);
+        drawPanel(h);
+        return;
+      }}
+    }}
+    if (!h.away) return;
+    if (target.closest(LEAVE_BUTTON)) {{
+      event.stopPropagation();
+      h.leaving = true;
+      return;
+    }}
+    const step = target.closest('[data-testid="stNumberInputStepUp"], [data-testid="stNumberInputStepDown"]');
+    const name = step === null ? null : boxOf(step);
+    if (name === null || h.host !== true || h.base === null) return;
+    const input = document.querySelector((name === "limit" ? LIMIT_BOX : WARN_BOX) + " input");
+    const text = (Number(input.value) + (step.dataset.testid.endsWith("Up") ? 1 : -1)).toFixed(1);
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, text);
+    input.dispatchEvent(new Event("input", {{ bubbles: true }}));
+    h.command(name, text, boxSeconds(text), true);
+    drawPanel(h);
+  }}, true);
+  const typed = (event) => {{
+    if (event.type === "keydown" && event.key !== "Enter") return;
+    if (h.host !== true || h.base === null || event.target.tagName !== "INPUT") return;
+    const name = boxOf(event.target);
+    if (name === null) return;
+    const text = event.target.value.trim();
+    const seconds = boxSeconds(text);
+    if (seconds !== (h.base[name] ?? null)) h.command(name, text === "" ? null : text, seconds, true);
+  }};
+  document.addEventListener("keydown", typed, true);
+  document.addEventListener("focusout", typed, true);
+  new MutationObserver((records) => {{
+    let own = false;
+    for (const {{ type, target }} of records) {{
+      if (type !== "attributes" || target.disabled !== true) continue;
+      if (target.matches(NEVER_GREYED)) {{
+        if (target.matches(LEAVE_BUTTON)) h.away = true;
+        target.disabled = false;
+      }} else own = true;
+    }}
+    if (own) h.drawHost();
+    const box = document.querySelector('[data-testid="stDialog"]');
+    if (box !== null && box.textContent.includes("Connection error")) box.querySelector('button[aria-label="Close"]')?.click();
+  }}).observe(document.body, {{ subtree: true, childList: true, attributes: true, attributeFilter: ["disabled"] }});
 }};
 
 // Copy Link (Terry, 2026-11-04): the address that connects to this session by
@@ -1474,13 +1727,16 @@ const wireBuzzer = (h, buzzer, win) => {{
 }};
 
 // A pop-out or pop-up opened, or a pop-up taken back, with the host's line wired.
-// The timer's buttons go through the clock's trigger, as a whole run: the page's
-// own Start, Stop and Reset are laid out by it, and must agree with these.
+// The timer's buttons are commands, as the page's own are (hub.command).
 const openWindow = (h, win, popup) => {{
   h.openPip(win, popup);
   const doc = win.document;
   for (const button of doc.querySelectorAll("[data-a]")) {{
-    button.addEventListener("click", () => h.send?.("control", {{ action: button.dataset.a, n: Date.now() }}));
+    button.addEventListener("click", () => {{
+      h.command(button.dataset.a);
+      h.draw(doc, h.pipMode);
+      h.drawBar(doc);
+    }});
   }}
   wireBuzzer(h, doc.querySelector("button.buzz"), win);
   listen(h, win);
@@ -1587,6 +1843,7 @@ export default function (component) {{
     h.listening = true;
     h.keepBuzz = () => keepBuzz(h);
     listen(h, window);
+    standFast(h);
     // On the document, once: Streamlit lays the button out afresh on its runs. Before Streamlit's own handler, whose run may rebuild it.
     document.addEventListener("click", (event) => {{
       const button = event.target.closest?.(COPY_BUTTON);
@@ -1765,7 +2022,10 @@ export default function (component) {
   } catch (error) {
     tabid = "";  // no storage for this page: the server cannot tell its tab
   }
-  setTriggerValue("cookies", { cookies, tab, browser, tabid });
+  // A page still open that the server has forgotten, cut off too long: the session on it, and its way of showing the times.
+  const open = window.speakerTime?.base ?? null;
+  const still = open === null ? null : { sid: open.sid, mode: window.speakerTime.pageMode };
+  setTriggerValue("cookies", { cookies, tab, browser, tabid, still });
 }
 """
 
@@ -1871,6 +2131,15 @@ _PAGE_STYLE = """
 }
 @keyframes speakertime-spin { to { transform: rotate(360deg); } }
 """ + f"""
+/* Streamlit's own notices of a lost connection, which nobody is to see (Terry, 2026-12-22); the app has no dialogs of its own. */
+[data-testid="stConnectionStatus"], [data-testid="stDialog"] {{ display: none !important; }}
+/* The host's line: the viewers' count, or that this page is cut off (_CUT_AFTER_MS), as the script says. */
+.speakertime-not-connected {{ display: none; }}
+html.speakertime-cut .speakertime-count {{ display: none; }}
+html.speakertime-cut [data-testid="stCaptionContainer"]:has(.speakertime-not-connected) {{ opacity: 1; }}
+/* The boxes' labels, which Streamlit greys with the boxes once it has lost the connection: the boxes go on working (standFast). */
+.st-key-{_LIMIT_BOX} [data-testid="stWidgetLabel"], .st-key-{_WARN_BOX} [data-testid="stWidgetLabel"] {{ color: inherit !important; }}
+html.speakertime-cut .speakertime-not-connected {{ display: inline; color: #ff0000 !important; font-weight: 700; }}
 /* Leave Session black on orange (Terry, 2026-11-04), whatever the pointer is doing; Streamlit's own rules for a
    hover or the focus would turn its text red, so these must win over them. */
 .st-key-{_LEAVE_BUTTON} button {{
@@ -2093,6 +2362,10 @@ class Heard:
     """The browser's id."""
     tabid: str | None = None
     """The tab's id."""
+    still: bool = False
+    """The page has its session on it already: not a reload, but a page the server has forgotten (cut off too long, web._READER_JS)."""
+    mode: str | None = None
+    """Such a page's way of showing the times."""
 
 
 def _cookies_read() -> None:
@@ -2145,11 +2418,19 @@ def heard_cookies(sent: object) -> Heard:
     heard.browser = browser if isinstance(browser, str) and _BROWSER_ID.fullmatch(browser) else None
     tabid = sent.get("tabid")
     heard.tabid = tabid if isinstance(tabid, str) and _BROWSER_ID.fullmatch(tabid) else None
+    still = sent.get("still")
+    if isinstance(still, dict) and heard.tab is not None and still.get("sid") == heard.tab:
+        heard.still = True
+        heard.mode = still.get("mode") if still.get("mode") in MODES else None
     return heard
 
 
 def _reconnected(sid: str, checked: Checked) -> None:
     _enter(sid, checked)
+    heard = heard_cookies(st.session_state.get(_HEARD))
+    if heard.still:
+        st.session_state[_MODE] = heard.mode or _mode()
+        return  # nothing said: nobody is to notice that the connection had gone (Terry, 2026-12-22)
     as_what = "its host" if checked.role == HOST else "a viewer"
     _notify("success", f"Reconnected to session {sid}, as {as_what}.")
 
@@ -2296,11 +2577,16 @@ def _control(action: str, value: float | None = None) -> None:
 
 
 def _control_sent() -> None:
-    """The host has pressed Start, Stop or Reset on its pop-out's or pop-up's line: as the page's own buttons do."""
+    """The host's commands, as its page keeps them until they are confirmed (hub.command): the page's own Start, Stop and Reset, a pop-out's, and what a box did not get through."""
     sent = _clock_sent("control")
-    action = sent.get("action") if isinstance(sent, dict) else None
-    if action in _POP_CONTROLS:
-        _control(action)
+    if not isinstance(sent, dict):
+        return
+    try:
+        REGISTRY.commands(st.session_state.get(_SID), _page(), sent.get("queue"), sent.get("kept"))
+    except Refused:
+        pass  # someone else hosts it now, or it has ended: the check-in lays the page out as it is, and says so
+    except ValueError as problem:
+        _notify("error", f"The command was not carried out: {problem}.")
 
 
 def _limit_changed() -> None:
@@ -2487,7 +2773,7 @@ def _host_controls(shown: Shown) -> None:
     start = _RESTART if shown.running or shown.elapsed > 0 else _START
     row.button(start, key=_START_BUTTON, on_click=_control, args=("start",), disabled=shown.running, type="primary")
     row.button("Stop", key=_STOP_BUTTON, on_click=_control, args=("stop",), disabled=not shown.running)
-    row.button("Reset", on_click=_control, args=("reset",), disabled=not shown.running and shown.elapsed == 0)
+    row.button("Reset", key=_RESET_BUTTON, on_click=_control, args=("reset",), disabled=not shown.running and shown.elapsed == 0)
     row.space("stretch")
     # Copy Link's work is in the browser, where the click may reach the clipboard (_CLOCK_JS, copyLink); its run does nothing.
     row.button(_COPY_LABEL, key=_COPY_BUTTON)
@@ -2515,7 +2801,8 @@ def _live(sid: str, role: str) -> None:
     if checked.role != role:
         _enter(sid, checked)
         if checked.role == HOST:
-            _notify("success", f"You are the host of session {sid} again.")
+            if not heard_cookies(state.get(_HEARD)).still:
+                _notify("success", f"You are the host of session {sid} again.")
         else:
             _notify("warning", f"Someone else became the host of session {sid} while you were away. You are now viewing it.")
         st.rerun(scope="app")
@@ -2533,7 +2820,11 @@ def _live(sid: str, role: str) -> None:
     shown = checked.shown
     if role == HOST:
         viewers = "1 viewer" if shown.viewers == 1 else f"{shown.viewers} viewers"
-        st.caption(f"{viewers} connected.")
+        # Both lines, of which the page's style shows one: the page cut off cannot be told by the server which (hub.drawCut).
+        st.caption(
+            f'<span class="speakertime-count">{viewers} connected.</span><span class="speakertime-not-connected">{_NOT_CONNECTED}</span>',
+            unsafe_allow_html=True,
+        )
     elif shown.hosted:
         st.caption(_connected_text(shown.viewers - 1))
     else:
