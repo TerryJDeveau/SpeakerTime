@@ -229,7 +229,7 @@ _MODE = "mode"            # this panel's way of showing the times (timer.MODES);
 _EPOCH = "epoch"          # the session's host_epoch when this panel last took the host's way
 _CLOCK = "clock"          # the clock element: its triggers, "mode" (the switch) and "size" (a slider)
 _LOST = "lost"            # the check-in's script found the clock gone from the page: lay the page out again
-_SYNC = "sync"            # the check-in's element: its triggers, "tick" (the pop-out's), "lost" and "buzz" (the host's Buzzer)
+_SYNC = "sync"            # the check-in's element: its triggers, "tick" (the pop-out's), "lost", "buzz" (the host's Buzzer) and "away" (the host's phone in another app)
 _ENTERED = "entered"      # the times this page has entered a session (_enter): a new count has the page's script fit the page to its window
 
 # The clock's look. A dark panel with light figures reads well from a lectern
@@ -734,6 +734,8 @@ const hub = () => (window.speakerTime ??= {{
   buzzWant: null,   // what this page last sent of it: true held, false let go; null for nothing
   buzzSentAt: -Infinity,  // when it last sent it (performance.now())
   buzzSend: null,   // sends it (the latest sync element's trigger)
+  awaySend: null,   // tells the server that this page, the host's, is hidden or shown again (the latest sync element's trigger)
+  awaySentAt: -Infinity,  // when it last did (performance.now())
   audio: null,      // the page's AudioContext, once it may sound (wake)
   tone: null,       // the buzzer while it sounds: {{ gain, oscillators }}
   wokenAt: -Infinity,  // when the sound was last asked to run (performance.now())
@@ -936,6 +938,7 @@ const hub = () => (window.speakerTime ??= {{
       const predicted = b.elapsed + (b.running ? (at - b.at) / 1000 : 0);
       if (Math.abs(predicted - reading.elapsed) <= RESYNC_S) {{
         b.buzz = reading.buzz === true;
+        b.away = reading.away === true;
         this.lastSync = at;
         this.buzzer(b.buzz);
         return;
@@ -943,7 +946,7 @@ const hub = () => (window.speakerTime ??= {{
     }}
     this.base = {{ sid: reading.sid, elapsed: reading.elapsed, running: reading.running, limit: reading.limit,
                   warning: reading.warning ?? null, version: reading.version, sizes: reading.sizes ?? {{}},
-                  look: reading.look ?? null, buzz: reading.buzz === true, reign: reading.reign, at }};
+                  look: reading.look ?? null, buzz: reading.buzz === true, away: reading.away === true, reign: reading.reign, at }};
     this.overlaid = keeping;
     if (keeping) this.replay(at);
     this.lastSync = at;
@@ -1634,6 +1637,7 @@ const drawPanel = (h) => {{
   if (why.textContent !== text) why.textContent = text;
   why.hidden = text === "";
   keepBuzz(h);
+  keepAway(h);
   root.querySelector(".buzzer").classList.toggle("on", h.buzzHeld);
   document.documentElement.classList.toggle("speakertime-deaf", h.deaf());
 }};
@@ -1859,6 +1863,26 @@ const holdOuter = (h) => {{
   }});
 }};
 
+// A phone pauses this page, and its connection closes, as soon as another app
+// is opened or the screen locks; the viewers were then offered the host's role
+// 10 s later (Terry, 2026-12-22). So the host's page tells the server as it is
+// hidden, at once, before the pause, and as it is shown again (Registry.away).
+// Sent again while a check-in since disagrees, as the Buzzer is (keepBuzz).
+// On a phone or tablet alone (a finger its main pointer): elsewhere a hidden
+// page goes on checking in. A page closed takes it back.
+const onPhone = () => window.matchMedia("(pointer: coarse)").matches;
+
+const sendAway = (h, away) => {{
+  if (h.host !== true || h.base === null || !onPhone()) return;
+  h.awaySentAt = performance.now();
+  try {{ h.awaySend?.(away); }} catch (error) {{}}  // the element that gave it is gone: sent again
+}};
+
+const keepAway = (h) => {{
+  if (h.host !== true || h.base === null || h.base.away === document.hidden) return;
+  if (h.lastSync > h.awaySentAt && performance.now() - h.awaySentAt > BUZZ_CHECK_MS) sendAway(h, document.hidden);
+}};
+
 // A Buzzer's button, in the page or a pop-out: held while it is down, or Space
 // or Enter on it; let go by its window's listeners (listen).
 const wireBuzzer = (h, buzzer, win) => {{
@@ -1995,6 +2019,8 @@ export default function (component) {{
     listen(h, window);
     standFast(h);
     holdOuter(h);
+    document.addEventListener("visibilitychange", () => sendAway(h, document.hidden));
+    window.addEventListener("pagehide", () => sendAway(h, false));
     // On the document, once: Streamlit lays the button out afresh on its runs. Before Streamlit's own handler, whose run may rebuild it.
     document.addEventListener("click", (event) => {{
       const button = event.target.closest?.(COPY_BUTTON);
@@ -2114,6 +2140,7 @@ export default function (component) {{
   h.update(data);
   h.kick = () => setTriggerValue("tick", Date.now());
   h.buzzSend = (on) => setTriggerValue("buzz", {{ on, n: Date.now() }});
+  h.awaySend = (away) => setTriggerValue("away", {{ away, n: Date.now() }});
   h.missing = h.clock !== null && h.clock.isConnected ? 0 : h.missing + 1;
   if (h.missing >= LOST_AFTER) {{
     h.missing = 0;
@@ -2836,6 +2863,17 @@ def _buzz_sent() -> None:
         pass  # no longer the host: the check-in that follows says so
 
 
+def _away_sent() -> None:
+    """The host's page, on a phone, hidden by another app or shown again (sent through the check-in's element, ``_SYNC_JS``)."""
+    sent = (st.session_state.get(_SYNC) or {}).get("away")
+    if not isinstance(sent, dict):
+        return
+    try:
+        REGISTRY.away(st.session_state.get(_SID), _page(), sent.get("away") is True)
+    except Refused:
+        pass  # no longer the host: the check-in that follows says so
+
+
 def _clock_lost() -> None:
     """The check-in's script has found the clock gone from the page (``_LOST_AFTER``): the fragment's run lays the whole page out again."""
     st.session_state[_LOST] = True
@@ -2971,7 +3009,7 @@ def _live(sid: str, role: str) -> None:
     state[_BEAT] = state.get(_BEAT, 0) + 1
     sync = st.components.v2.component("speakertime_sync", js=_SYNC_JS)
     sync(key=_SYNC, data={"sid": sid, "beat": state[_BEAT], **checked.shown.for_script()}, on_tick_change=_ticked,
-         on_lost_change=_clock_lost, on_buzz_change=_buzz_sent)
+         on_lost_change=_clock_lost, on_buzz_change=_buzz_sent, on_away_change=_away_sent)
     shown = checked.shown
     if role == HOST:
         viewers = "1 viewer" if shown.viewers == 1 else f"{shown.viewers} viewers"

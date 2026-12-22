@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from speakertime import colours, ids  # noqa: E402
 from speakertime.colours import BLACK, DARK, LIGHT, WHITE  # noqa: E402
 from speakertime.sessions import (  # noqa: E402
-    BUZZ_HOLD_S, EXPIRE_AFTER_S, HOST, HOST_GRACE_S, REMOTE_RETRY_S, SIZE_DEFAULT, SIZE_MAX, SIZE_MIN, VIEWER, Refused, Registry,
+    BUZZ_HOLD_S, EXPIRE_AFTER_S, HOST, HOST_AWAY_S, HOST_GRACE_S, REMOTE_RETRY_S, SIZE_DEFAULT, SIZE_MAX, SIZE_MIN, VIEWER, Refused, Registry,
     Settings,
 )
 from speakertime.store import GIST_DESCRIPTION, GIST_FILE, GistStore  # noqa: E402
@@ -707,6 +707,53 @@ def buzzer_checks() -> None:
     check("never remembered with the settings", "buzz" in json.dumps(asdict(reg.remembered("BZ"))), False)
 
 
+def away_checks() -> None:
+    """v1.25: a host's phone in another app, its connection closed: the offer HOST_AWAY_S after its last word, not HOST_GRACE_S (Terry, 2026-12-22)."""
+    clock = Clock()
+    on = {"H", "V"}
+    reg = Registry(clock=clock, connected=lambda page: page in on)
+    _, token, _ = reg.create("AWAY", "H")
+    reg.join("AWAY", "V", None)
+
+    def refused(call) -> bool:
+        try:
+            call()
+        except Refused:
+            return True
+        return False
+
+    before = reg.shown("AWAY").version
+    reg.away("AWAY", "H", True)
+    check("hidden: the script is told, nothing for a page to show", (reg.shown("AWAY").for_script()["away"], reg.shown("AWAY").version), (True, before))
+    on.discard("H")
+    clock.step(HOST_GRACE_S + 1)
+    check("its connection closed for longer than any other host's may be: still hosted, and not to be taken",
+          (reg.shown("AWAY").hosted, refused(lambda: reg.assume_host("AWAY", "V"))), (True, True))
+    clock.step(HOST_AWAY_S - HOST_GRACE_S - 2)
+    check("just short of HOST_AWAY_S: still hosted", reg.shown("AWAY").hosted, True)
+    clock.step(2)
+    check("past it: the role is offered", reg.shown("AWAY").hosted, False)
+    on.add("H")
+    reg.check_in("AWAY", "H", token)
+    reg.away("AWAY", "H", False)
+    on.discard("H")
+    clock.step(HOST_GRACE_S - 1)
+    check("shown again, then its connection lost: hosted within HOST_GRACE_S", reg.shown("AWAY").hosted, True)
+    clock.step(2)
+    check("and offered after it, as ever", reg.shown("AWAY").hosted, False)
+    on.add("H")
+    reg.check_in("AWAY", "H", token)
+    reg.away("AWAY", "H", True)
+    check("a viewer cannot say it", refused(lambda: reg.away("AWAY", "V", False)), True)
+    on.discard("H")
+    clock.step(HOST_AWAY_S + 1)
+    reg.assume_host("AWAY", "V")
+    on.discard("V")
+    clock.step(HOST_GRACE_S + 1)
+    check("another host since: not away, so HOST_GRACE_S for that one", (reg.shown("AWAY").away, reg.shown("AWAY").hosted), (False, False))
+    check("never remembered with the settings", "away" in json.dumps(asdict(reg.remembered("AWAY"))), False)
+
+
 def kept_command_checks() -> None:
     """v1.23: the host's commands kept by its page while it is cut off: each applied once, in order, as of when it was given (Terry, 2026-12-22)."""
     clock = Clock()
@@ -782,6 +829,7 @@ def main() -> int:
     remember_checks()
     remote_checks()
     buzzer_checks()
+    away_checks()
     for failure in FAILURES:
         print("FAIL", failure)
     print(f"{COUNT - len(FAILURES)} of {COUNT} checks passed")

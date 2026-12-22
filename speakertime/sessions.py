@@ -74,6 +74,14 @@ by itself) never offers the host's role to anyone. Its page checks in once a
 second while shown (``web.CHECK_IN_S``).
 """
 
+HOST_AWAY_S = 120.0
+"""For this long instead, where the page has said that it is hidden (``Registry.away``).
+
+A phone pauses its browser, and the connection closes, as soon as another app
+is opened or the screen locks, so a host who looked at a message lost the role
+to whoever answered first (Terry, 2026-12-22). Every other loss keeps the 10 s.
+"""
+
 COMMANDS = ("start", "stop", "reset", "limit", "warning")
 """What the host's buttons and boxes ask for (``Registry.control``, ``Registry.commands``)."""
 
@@ -209,6 +217,8 @@ class Session:
     """The hosting page's tab (a random id the tab keeps through its reloads, ``web``); None where the page could not say."""
     host_seen: float = 0.0
     """When the host's page last checked in (the monotonic clock)."""
+    host_away: bool = False
+    """The host's page has said that it is hidden, on a phone in another app (``Registry.away``): HOST_AWAY_S for HOST_GRACE_S."""
     viewers: dict[str, float] = field(default_factory=dict)
     """Each viewer's page id and when it last checked in."""
     attended: float = 0.0
@@ -265,7 +275,7 @@ class Shown:
     limit: float | None
     version: int
     hosted: bool
-    """True while a host's page is connected (or was, within HOST_GRACE_S)."""
+    """True while a host's page is connected (or was, within HOST_GRACE_S, or HOST_AWAY_S if it had gone to another app)."""
     viewers: int
     """How many viewers' pages are connected."""
     sizes: dict[str, int]
@@ -284,6 +294,8 @@ class Shown:
     """The warning's colour as chosen: AUTO or a name of ``colours.WARNING_CANDIDATES``."""
     buzzing: bool
     """Whether the host's Buzzer is held."""
+    away: bool
+    """``Session.host_away``: the host's page says it again if this is not so."""
     now: float
     """The server's clock at this moment, from which a page reckons when a command was given."""
     reign: str
@@ -300,6 +312,7 @@ class Shown:
             "warning": limit_seconds(self.warning),
             "version": self.version,
             "buzz": self.buzzing,
+            "away": self.away,
             "now": self.now,
             "reign": self.reign,
             "applied": dict(self.applied),
@@ -516,14 +529,14 @@ class Registry:
 
     # -- the rules about pages -------------------------------------------
 
-    def _live(self, page: str | None, seen: float, now: float) -> bool:
-        """Whether a page counts as there: connected, or heard from within HOST_GRACE_S."""
+    def _live(self, page: str | None, seen: float, now: float, grace: float = HOST_GRACE_S) -> bool:
+        """Whether a page counts as there: connected, or heard from within ``grace``."""
         if page is None:
             return False
-        return now - seen < HOST_GRACE_S or self._connected(page) is True
+        return now - seen < grace or self._connected(page) is True
 
     def _host_live(self, session: Session, now: float) -> bool:
-        return self._live(session.host, session.host_seen, now)
+        return self._live(session.host, session.host_seen, now, HOST_AWAY_S if session.host_away else HOST_GRACE_S)
 
     def _host_gone(self, session: Session, now: float) -> bool:
         """Whether the host's own page has closed, for the holder of the token, who need not wait out the grace.
@@ -561,6 +574,7 @@ class Registry:
         session.host = page
         session.host_tab = tab
         session.host_seen = now
+        session.host_away = False
         if token is None:
             session.token = _new_token()
             session.reign = _new_reign()
@@ -602,6 +616,7 @@ class Registry:
             warning=session.warning,
             warning_colour=session.warning_colour,
             buzzing=now < session.buzz_until,
+            away=session.host_away,
             now=now,
             reign=session.reign,
             applied=dict(session.applied),
@@ -881,6 +896,19 @@ class Registry:
             session.attended = now
             if was != bool(on):
                 session.version += 1
+
+    def away(self, sid: str, page: str, away: bool) -> None:
+        """The host's page hidden (``away``), on a phone in another app, or shown again. Refused for a page that does not host ``sid``.
+
+        Hidden, it counts as there for HOST_AWAY_S after its last word rather
+        than HOST_GRACE_S. No page shows it, so it is no new version.
+        """
+        with self._lock:
+            now = self._clock()
+            session = self._host_session(sid, page)
+            session.host_away = bool(away)
+            session.host_seen = now
+            session.attended = now
 
     def set_size(self, sid: str, page: str, timer: str, percent: object) -> None:
         """The host's slider beside a timer: its size for every page, in percent. Refused for a page that does not host ``sid``.
