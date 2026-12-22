@@ -27,6 +27,7 @@ import io
 import json
 import math
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -45,6 +46,8 @@ from speakertime.colours import CLOCK_COLOURS, WARNING_CANDIDATES, complement  #
 from speakertime.sessions import BUZZ_HOLD_S, HOST_GRACE_S  # noqa: E402
 
 FAILURES: list[str] = []
+PAGE_MS = 30_000
+"""The longest a page may take to open, join or be laid out: a limit, not a wait, and generous, since 8 s was too short with every processor taken (2026-12-22)."""
 
 # The clock's three texts, read through its shadow root (a components v2 element).
 _CLOCK_TEXTS = """() => {
@@ -204,6 +207,18 @@ def settled(read, expected: object, seconds: float = 3.0) -> object:
         time.sleep(0.1)
 
 
+def arrived(page: Page) -> None:
+    """Wait until a page just opened or reloaded has settled on its screen: the start screen's, a session's or the waiting one's last button is there.
+
+    Until then it reads "Starting ...", with no buttons, while the browser's
+    notes are read: up to 7 s with every processor taken by other work
+    (measured 2026-12-22). A fixed wait of 1.5 or 2 s then read a page still
+    loading as the start screen, and failed three checks of an app that was right.
+    """
+    page.locator('[data-testid="stMain"] button').filter(has_text=re.compile("^(Connect to Session|Leave Session|Cancel)$")).first.wait_for(timeout=30000)
+    page.wait_for_timeout(300)
+
+
 def main_text(page: Page) -> str:
     return page.locator('[data-testid="stMain"]').inner_text()
 
@@ -322,18 +337,23 @@ def first_pages(browser, errors: list[str], shot) -> None:
 
     # 5. The host reloads: the host again by the cookie, with nothing typed; nobody saw a hostless moment.
     a.reload()
-    a.get_by_text("You are the host.").wait_for(timeout=8000)
+    a.get_by_text("You are the host.").wait_for(timeout=PAGE_MS)
     ok("a reloaded host is the host again", True)
     restored = settled(lambda: limit_box(a).input_value(), "2.3")
     ok("its Time Limit box as it was", restored == "2.3", restored)
     a.wait_for_timeout(1500)
-    texts = [clock(a), clock(b), clock(c)]
-    ok("all agree after the reload", texts[0] == texts[1] == texts[2], texts)
+    # Read one after another, the second may tick over between two of them (the clocks stand some 0.05 s apart): then once more.
+    texts: list = []
+
+    def agree() -> bool:
+        texts[:] = [clock(a), clock(b), clock(c)]
+        return texts[0] == texts[1] == texts[2]
+    ok("all agree after the reload", settled(agree, True) is True, texts)
     ok("no viewer was offered the host's role", "Assume Host Role" not in main_text(b))
 
     # 6. A viewer reloads: a viewer again by itself.
     c.reload()
-    c.get_by_text("You are viewing it.").wait_for(timeout=8000)
+    c.get_by_text("You are viewing it.").wait_for(timeout=PAGE_MS)
     ok("a reloaded viewer reconnects", True)
 
     # 7. The host's window closes: after the grace, the viewers are offered the role; the timers run on.
@@ -358,7 +378,7 @@ def first_pages(browser, errors: list[str], shot) -> None:
 
     # 8. The creator comes back while C hosts: a viewer (C's Yes made a new host token).
     a = open_page("A")
-    a.get_by_text("You are viewing it.").wait_for(timeout=8000)
+    a.get_by_text("You are viewing it.").wait_for(timeout=PAGE_MS)
     ok("a creator who comes back while another hosts views", True)
     button(c, "Stop").click()
     a.wait_for_timeout(2200)
@@ -374,7 +394,7 @@ def first_pages(browser, errors: list[str], shot) -> None:
     button(b, "Leave Session").click()
     button(b, "Connect to Session").wait_for()
     b.reload()
-    button(b, "Connect to Session").wait_for(timeout=8000)
+    button(b, "Connect to Session").wait_for(timeout=PAGE_MS)
     b.wait_for_timeout(1500)
     ok("after Leave Session a reload does not reconnect", "Reconnected" not in main_text(b))
 
@@ -389,11 +409,11 @@ def first_pages(browser, errors: list[str], shot) -> None:
     c.wait_for_timeout(1500)
     id_box(c).fill("TALK1")
     button(c, "Connect to Session").click()
-    c.get_by_text("You are viewing it.").wait_for(timeout=8000)
-    button(c, "Yes").wait_for(timeout=8000)
+    c.get_by_text("You are viewing it.").wait_for(timeout=PAGE_MS)
+    button(c, "Yes").wait_for(timeout=PAGE_MS)
     ok("back by Connect to Session, nobody hosting: a viewer, offered the role", "You are the host." not in main_text(c))
     button(c, "Yes").click()
-    c.get_by_text("You are the host.").wait_for(timeout=8000)
+    c.get_by_text("You are the host.").wait_for(timeout=PAGE_MS)
     ok("its own Yes: the host again, its cookie holding the new key", settled(lambda: "TALK1" in held(), True, 3.0) is True, held())
 
     # 10. The pop-out: a window of its own, ticking, following a Stop.
@@ -476,7 +496,7 @@ _HAS_CLOCK = "() => [...document.querySelectorAll('*')].some(e => e.shadowRoot &
 
 def on_clock(page: Page, script: str, arg: object = None) -> object:
     """Run ``script`` on the page's clock once it is there: a run of the page rebuilds the clock, which is missing for a moment."""
-    page.wait_for_function(_HAS_CLOCK, polling=100, timeout=8000)  # timed: a page behind a pop-out may get no animation frames
+    page.wait_for_function(_HAS_CLOCK, polling=100, timeout=PAGE_MS)  # timed: a page behind a pop-out may get no animation frames
     return page.evaluate(script, arg)
 
 
@@ -667,7 +687,7 @@ def sizes_and_modes(a: Page, b: Page, c: Page, pip: Page, shot) -> Page:
     ok("the pop-out in minutes", "." in pip.evaluate(_POPOUT)["elapsed"], pip.evaluate(_POPOUT))
     # A host connecting (here the host's page reloaded, its panel at H:MM:SS): every panel takes the host's way again.
     c.reload()
-    c.get_by_text("You are the host.").wait_for(timeout=8000)
+    c.get_by_text("You are the host.").wait_for(timeout=PAGE_MS)
     after_reload = [settled(lambda: mode_of(p_), "clock", 4.0) for p_ in (a, b)]
     ok("a host connecting: every viewer takes the host's way", after_reload == ["clock", "clock"], after_reload)
     ok("the reloaded host's sizes kept", on_clock(c, f"() => [...{_CLOCK_ROOT}.querySelectorAll('input.size')].map(s => s.value)") == ["100", "400"])
@@ -792,8 +812,7 @@ def windows_of_one_browser(browser, errors: list[str]) -> None:
         page = profile.new_page()
         page.on("pageerror", lambda error: errors.append(f"window: {error}"))
         page.goto(profile_url)
-        page.locator('[data-testid="stApp"]').wait_for()
-        page.wait_for_timeout(2000)
+        arrived(page)
         return page
 
     def where(page: Page) -> str:
@@ -815,7 +834,7 @@ def windows_of_one_browser(browser, errors: list[str]) -> None:
     w3.close()
     for page, sid in ((w1, "ALPHA"), (w2, "BRAVO")):
         page.reload()
-        page.get_by_text("You are the host.").wait_for(timeout=8000)
+        arrived(page)
         ok(f"reloaded, the window hosting {sid} hosts {sid} again", where(page) == f"Session ID: {sid} You are the host.", where(page))
     w1.close()
     w4 = window()
@@ -827,7 +846,7 @@ def windows_of_one_browser(browser, errors: list[str]) -> None:
     ok("both closed, a new window: a Rejoin button for each", where(w5) == "start screen" and labels == ["Rejoin ALPHA as host", "Rejoin BRAVO as host"],
        [where(w5), labels])
     button(w5, "Rejoin BRAVO as host").click()
-    w5.get_by_text("You are the host.").wait_for(timeout=5000)
+    w5.get_by_text("You are the host.").wait_for(timeout=30000)
     ok("Rejoin: the host of BRAVO", where(w5) == "Session ID: BRAVO You are the host.", where(w5))
     profile.close()
 
@@ -841,10 +860,10 @@ def windows_of_one_browser(browser, errors: list[str]) -> None:
     viewer = window()
     id_box(viewer).fill("DELTA")
     button(viewer, "Connect to Session").click()
-    viewer.get_by_text("You are viewing it.").wait_for(timeout=5000)
+    viewer.get_by_text("You are viewing it.").wait_for(timeout=30000)
     for round_ in (1, 2):
         host.reload()
-        host.get_by_text("You are the host.").wait_for(timeout=8000)
+        arrived(host)
         host.wait_for_timeout(2500)
         ok(f"two tabs, the host's reloaded ({round_}): host and viewer as they were",
            (where(host), where(viewer)) == ("Session ID: DELTA You are the host.", "Session ID: DELTA You are viewing it."),
@@ -897,7 +916,8 @@ def popups_of_one_browser(browser, errors: list[str], shot) -> None:
     pressed(host)
     seen = settled(lambda: [label(v1), label(v2)], [_POPUP_OPEN] * 2)
     ok("the host's pop-out open: the other two tabs offer a pop-up", seen == [_POPUP_OPEN] * 2, seen)
-    why = on_clock(v1, _WHY)
+    # The other tab may see that the pop-out is held a moment before it sees by which session.
+    why = settled(lambda: "ECHO" in (on_clock(v1, _WHY) or ""), True) and on_clock(v1, _WHY)
     ok("with a note naming the session",
        why == "Another tab of this browser has the on-top pop-out (session ECHO). The browser allows one at a time.", why)
     shot(v1, "7-popup-offered.png")
@@ -918,7 +938,7 @@ def popups_of_one_browser(browser, errors: list[str], shot) -> None:
     ok("the first to press has it: the host's tab offers a pop-up now", seen == _POPUP_OPEN, seen)
 
     v1.reload()
-    v1.get_by_text("You are viewing it.").wait_for(timeout=8000)
+    v1.get_by_text("You are viewing it.").wait_for(timeout=PAGE_MS)
     seen = settled(lambda: label(v1), "Close the pop-up", 5.0)
     ok("a tab reloaded takes back its pop-up", seen == "Close the pop-up" and not popup.is_closed(), seen)
     seen = ticking(popup)
@@ -935,9 +955,9 @@ def popups_of_one_browser(browser, errors: list[str], shot) -> None:
     # 19. A tab left open while the server restarts with other code (a Reboot after a merge) holds a note of the timer
     # made by the earlier code: retired, its pop-out closed, the tab reloaded, back in its session, and told (2026-11-03).
     pip = pressed(host)
-    with host.expect_event("load", timeout=8000):
+    with host.expect_event("load", timeout=PAGE_MS):
         host.evaluate("window.speakerTime.key = 'earlier'")
-    host.get_by_text("You are the host.").wait_for(timeout=8000)
+    host.get_by_text("You are the host.").wait_for(timeout=PAGE_MS)
     note = settled(lambda: on_clock(host, _NOTE), _UPDATED, 4.0)
     ok("an earlier version's note: its pop-out closed, the tab reloaded and still the host, and told so",
        pip.is_closed() and note == _UPDATED and on_clock(host, "() => window.speakerTime.key") != "earlier", note)
@@ -1171,7 +1191,7 @@ def fitted_to_the_window(browser, errors: list[str], shot) -> None:
         page.wait_for_timeout(1500)
         id_box(page).fill(sid)
         button(page, "Create New Session" if create else "Connect to Session").click()
-        page.get_by_text("You are the host." if create else "You are viewing it.").wait_for(timeout=8000)
+        page.get_by_text("You are the host." if create else "You are viewing it.").wait_for(timeout=PAGE_MS)
         return page
 
     def all_shown(seen: dict) -> bool:
@@ -1235,7 +1255,7 @@ def fitted_to_the_window(browser, errors: list[str], shot) -> None:
 
     # Connecting again fits again: a reload, a session entered after leaving, a viewer becoming the host.
     host.reload()
-    host.get_by_text("You are the host.").wait_for(timeout=8000)
+    host.get_by_text("You are the host.").wait_for(timeout=PAGE_MS)
     seen = fit_of(host)
     # The note saying it has reconnected takes it a little past the window, where a column's scale of 0.92 would have kept it inside (web._FIT_TEXT).
     ok("the host's page reloaded with the sizes at 800: fitted again, its text at full size, a scroll reaching the rest", scrolled(seen) and seen["page"] == 1 and seen["panel"] < before["panel"], seen)
@@ -1245,8 +1265,8 @@ def fitted_to_the_window(browser, errors: list[str], shot) -> None:
     ok("Leave Session: the start screen at its full size", roomy.evaluate(_COLUMN_ZOOM) == "1", roomy.evaluate(_COLUMN_ZOOM))
     entered = roomy.evaluate("window.speakerTime.entered")
     button(roomy, "Connect to Session").click()
-    roomy.get_by_text("You are viewing it.").wait_for(timeout=8000)
-    roomy.wait_for_function("(before) => window.speakerTime.entered !== before", arg=entered, polling=100, timeout=8000)
+    roomy.get_by_text("You are viewing it.").wait_for(timeout=PAGE_MS)
+    roomy.wait_for_function("(before) => window.speakerTime.entered !== before", arg=entered, polling=100, timeout=PAGE_MS)
     seen = fit_of(roomy)
     ok("connecting again in a smaller window: fitted to it", scrolled(seen) and seen["page"] * seen["panel"] < 1, seen)
     host.close()
@@ -1255,7 +1275,7 @@ def fitted_to_the_window(browser, errors: list[str], shot) -> None:
     button(small_viewer, "Yes").click()
     small_viewer.get_by_text("You are the host.").wait_for(timeout=5000)
     # The role's text comes before the clock's data: until that arrives, the last fit is what there is to read.
-    small_viewer.wait_for_function("(before) => window.speakerTime.entered !== before", arg=entered, polling=100, timeout=8000)
+    small_viewer.wait_for_function("(before) => window.speakerTime.entered !== before", arg=entered, polling=100, timeout=PAGE_MS)
     seen = fit_of(small_viewer)
     ok("a viewer becoming the host: fitted again, with the host's controls", scrolled(seen), seen)
     for page in (viewer, roomy, small_viewer):
@@ -1290,7 +1310,7 @@ def host_line_in_popout(browser, errors: list[str], shot) -> None:
         page.wait_for_timeout(1500)
         id_box(page).fill(sid)
         button(page, "Create New Session" if create else "Connect to Session").click()
-        page.get_by_text("You are the host." if create else "You are viewing it.").wait_for(timeout=8000)
+        page.get_by_text("You are the host." if create else "You are viewing it.").wait_for(timeout=PAGE_MS)
         page.wait_for_timeout(800)
         return page
 
@@ -1390,7 +1410,7 @@ def host_line_in_popout(browser, errors: list[str], shot) -> None:
     popup.locator('[data-a="start"]').click()
     ok("Start in the pop-up: running", settled(lambda: popup.evaluate(_LINE_SEEN)["start"], ["Restart", True], 3.0) == ["Restart", True], popup.evaluate(_LINE_SEEN))
     other.reload()
-    other.get_by_text("You are the host.").wait_for(timeout=8000)
+    other.get_by_text("You are the host.").wait_for(timeout=PAGE_MS)
     other.wait_for_timeout(1500)
     popup.locator('[data-a="stop"]').click()
     ok("its tab reloaded and the pop-up taken back: its buttons still work",
@@ -1425,14 +1445,14 @@ def join_link(browser, errors: list[str]) -> None:
     host.wait_for_timeout(1500)
     id_box(host).fill("NOVEMBER")
     button(host, "Create New Session").click()
-    host.get_by_text("You are the host.").wait_for(timeout=8000)
+    host.get_by_text("You are the host.").wait_for(timeout=PAGE_MS)
 
     # A speaker's page opened from a link: nothing typed or clicked. It may not sound until clicked, and says so.
     speaker = browser.new_context(viewport={"width": 700, "height": 1300}).new_page()
     speaker.on("pageerror", lambda error: errors.append(f"link: {error}"))
     read = quiet(speaker)
     speaker.goto(profile_url + "?session=november")
-    seen = settled(lambda: read("document.body.innerText.includes('You are viewing it.')"), True, 10.0)
+    seen = settled(lambda: read("document.body.innerText.includes('You are viewing it.')"), True, PAGE_MS / 1000)
     ok("a link to a running session: the page connected, as a viewer, nothing typed", seen is True, seen)
     seen = settled(lambda: (read(_BUZZ_SEEN) or {}).get("note"), _BUZZ_NOTE, 5.0)
     ok("and says that it must be clicked once before it can sound", seen == _BUZZ_NOTE, seen)
@@ -1440,14 +1460,14 @@ def join_link(browser, errors: list[str]) -> None:
 
     # With the switch too; Leave Session then takes the session out of the address and keeps the switch.
     linked = opened("?session=NOVEMBER&silent")
-    linked.get_by_text("You are viewing it.").wait_for(timeout=10000)
+    linked.get_by_text("You are viewing it.").wait_for(timeout=PAGE_MS)
     ok("a link with the switch too: connected, and silent", _SILENT_TEXT in main_text(linked))
     button(linked, "Leave Session").click()
     button(linked, "Connect to Session").wait_for()
     settled(lambda: "session=" in linked.url, False, 3.0)
     ok("Leave Session: the session out of the address, the switch kept", "session=" not in linked.url and "silent" in linked.url, linked.url)
     linked.reload()
-    button(linked, "Connect to Session").wait_for(timeout=10000)
+    button(linked, "Connect to Session").wait_for(timeout=PAGE_MS)
     linked.wait_for_timeout(1500)
     ok("and a reload stays on the start screen", "You are viewing it." not in main_text(linked), main_text(linked)[:80])
     linked.context.close()
@@ -1456,19 +1476,19 @@ def join_link(browser, errors: list[str]) -> None:
     # value. Each is read as two switches, not as a session called NOVEMBERSILENT.
     for address in ("?silent&session=NOVEMBER", "?session=NOVEMBER?silent", "?silent?session=NOVEMBER", "?session=NOVEMBER;silent", "?session=NOVEMBER?-silent"):
         page = opened(address)
-        page.get_by_text("You are viewing it.").wait_for(timeout=10000)
+        page.get_by_text("You are viewing it.").wait_for(timeout=PAGE_MS)
         seen = main_text(page)
         ok(f"{address}: that session, and silent", "Session ID: NOVEMBER" in seen and _SILENT_TEXT in seen, seen[:80])
         page.context.close()
     # The ones a browser takes itself: # ends the query, + reads as a space; encoded, as v1.19's Copy Link wrote them: left out as the box leaves them out.
     for address in ("?session=NOVEMBER#5", "?session=NOV+EMBER", "?session=NOV%26EM%23B%2BER"):
         page = opened(address)
-        page.get_by_text("You are viewing it.").wait_for(timeout=10000)
+        page.get_by_text("You are viewing it.").wait_for(timeout=PAGE_MS)
         seen = main_text(page)
         ok(f"{address}: session NOVEMBER, not silent", "Session ID: NOVEMBER" in seen and _SILENT_TEXT not in seen, seen[:80])
         page.context.close()
     linked = opened("?session=NOVEMBER?silent")
-    linked.get_by_text("You are viewing it.").wait_for(timeout=10000)
+    linked.get_by_text("You are viewing it.").wait_for(timeout=PAGE_MS)
     button(linked, "Leave Session").click()
     button(linked, "Connect to Session").wait_for()
     settled(lambda: "session=" in linked.url, False, 3.0)
@@ -1477,7 +1497,7 @@ def join_link(browser, errors: list[str]) -> None:
 
     # The host's own browser, its host's page open: the link makes a viewer; no second host.
     own = opened("?session=NOVEMBER", host.context)
-    own.get_by_text("You are viewing it.").wait_for(timeout=10000)
+    own.get_by_text("You are viewing it.").wait_for(timeout=PAGE_MS)
     ok("a link opened in the browser hosting that session, its host's page open: a viewer", "You are the host." in main_text(host))
     own.close()
 
@@ -1485,33 +1505,33 @@ def join_link(browser, errors: list[str]) -> None:
     # the session out of the address and the switch kept. Create New Session there hosts it; Connect to Session waits
     # for it and joins by itself once it is created.
     opener = opened("?session=OSCAR&silent")
-    button(opener, "Create New Session").wait_for(timeout=10000)
+    button(opener, "Create New Session").wait_for(timeout=PAGE_MS)
     opener.wait_for_timeout(1500)
     seen = [id_box(opener).input_value(), "OSCAR is not running now" in main_text(opener), "connection pending" in main_text(opener)]
     ok("a link to a session not running: the start screen, its ID in the box, saying so", seen == ["OSCAR", True, False], seen)
     settled(lambda: "session=" in opener.url, False, 3.0)
     ok("and the session out of the address, the switch kept", "session=" not in opener.url and "silent" in opener.url, opener.url)
     waiting = opened("?session=OSCAR")
-    button(waiting, "Connect to Session").wait_for(timeout=10000)
+    button(waiting, "Connect to Session").wait_for(timeout=PAGE_MS)
     waiting.wait_for_timeout(1500)
     button(waiting, "Connect to Session").click()
-    waiting.get_by_text("Please wait, connection pending").wait_for(timeout=10000)
+    waiting.get_by_text("Please wait, connection pending").wait_for(timeout=PAGE_MS)
     ok("Connect to Session there: waiting for it", True)
     button(opener, "Create New Session").click()
-    opener.get_by_text("You are the host.").wait_for(timeout=8000)
+    opener.get_by_text("You are the host.").wait_for(timeout=PAGE_MS)
     ok("Create New Session on the page the link opened: its host, silent", _SILENT_TEXT in main_text(opener), main_text(opener)[:80])
     waiting.get_by_text("You are viewing it.").wait_for(timeout=5000)
     ok("the page waiting for it: joined by itself", True)
     later = opened("?session=OSCAR")
-    later.get_by_text("You are viewing it.").wait_for(timeout=10000)
+    later.get_by_text("You are viewing it.").wait_for(timeout=PAGE_MS)
     ok("the link once the session runs: connected, as a viewer", True)
     for page in (opener, waiting, later):
         page.context.close()
     cancelled = opened("?session=PAPA")
-    button(cancelled, "Connect to Session").wait_for(timeout=10000)
+    button(cancelled, "Connect to Session").wait_for(timeout=PAGE_MS)
     cancelled.wait_for_timeout(1500)
     button(cancelled, "Connect to Session").click()
-    button(cancelled, "Cancel").click(timeout=10000)
+    button(cancelled, "Cancel").click(timeout=PAGE_MS)
     button(cancelled, "Connect to Session").wait_for()
     seen = [id_box(cancelled).input_value(), "session=" in cancelled.url]
     ok("Cancel then: the start screen, the ID in the box, the address without it", seen == ["PAPA", False], seen)
@@ -1559,7 +1579,7 @@ def day_and_night(browser, errors: list[str], shot) -> None:
         page.wait_for_timeout(1500)
         id_box(page).fill(sid)
         button(page, "Create New Session" if create else "Connect to Session").click()
-        page.get_by_text("You are the host." if create else "You are viewing it.").wait_for(timeout=8000)
+        page.get_by_text("You are the host." if create else "You are viewing it.").wait_for(timeout=PAGE_MS)
         page.wait_for_timeout(800)
         return page
 
@@ -1638,7 +1658,7 @@ def day_and_night(browser, errors: list[str], shot) -> None:
 
     # Remembered through a reload, for this session and no other.
     viewer.reload()
-    viewer.get_by_text("You are viewing it.").wait_for(timeout=8000)
+    viewer.get_by_text("You are viewing it.").wait_for(timeout=PAGE_MS)
     seen = after(viewer, night)
     ok("reloaded: still Night, the host's panel being white", seen == night and on_clock(viewer, _DAYNIGHT_SEEN)["on"] == "night" and painted(host) == day, seen)
     other_host = connected(browser.new_context(viewport=size), "ROMEO", True)
@@ -1679,7 +1699,7 @@ def day_and_night(browser, errors: list[str], shot) -> None:
     viewer.wait_for_timeout(800)
     ok("Leave Session forgets it", "QUEBEC" not in viewer.evaluate("decodeURIComponent(document.cookie)").split(_DAYNIGHT_COOKIE)[-1] or not kept(viewer), viewer.evaluate("decodeURIComponent(document.cookie)"))
     button(viewer, "Connect to Session").click()
-    viewer.get_by_text("You are viewing it.").wait_for(timeout=8000)
+    viewer.get_by_text("You are viewing it.").wait_for(timeout=PAGE_MS)
     choose("elapsed", "white")
     seen = after(viewer, night)
     ok("back in the session: the default again, following the host", seen == night, seen)
@@ -1710,7 +1730,7 @@ def host_row_and_link(browser, errors: list[str], shot) -> None:
         page.wait_for_timeout(1500)
         id_box(page).fill(sid)
         button(page, "Create New Session").click()
-        page.get_by_text("You are the host.").wait_for(timeout=8000)
+        page.get_by_text("You are the host.").wait_for(timeout=PAGE_MS)
         page.wait_for_timeout(800)
         return page
 
@@ -1760,7 +1780,7 @@ def host_row_and_link(browser, errors: list[str], shot) -> None:
     viewer = other.new_page()
     viewer.on("pageerror", lambda error: errors.append(f"copy link, viewer: {error}"))
     viewer.goto(want)
-    viewer.get_by_text("You are viewing it.").wait_for(timeout=10000)
+    viewer.get_by_text("You are viewing it.").wait_for(timeout=PAGE_MS)
     ok("and that link connects to that session", "AB1@" in main_text(viewer), main_text(viewer)[:120])
     ok("a viewer has Leave Session and no Copy Link", button(viewer, "Leave Session").count() == 1 and button(viewer, "Copy Link").count() == 0)
     other.close()
@@ -1777,7 +1797,7 @@ def frame_minimum_and_recovery(browser, errors: list[str]) -> None:
         page.wait_for_timeout(1500)
         id_box(page).fill(sid)
         button(page, "Create New Session" if create else "Connect to Session").click()
-        page.get_by_text("You are the host." if create else "You are viewing it.").wait_for(timeout=8000)
+        page.get_by_text("You are the host." if create else "You are viewing it.").wait_for(timeout=PAGE_MS)
         return page
 
     def sized(width: int, height: int):
@@ -1832,7 +1852,7 @@ def frame_minimum_and_recovery(browser, errors: list[str]) -> None:
         id_box(page).fill(f"PHONE{attempt}")
         page.evaluate(counting)
         button(page, "Create New Session").click()
-        page.get_by_text("You are the host.").wait_for(timeout=8000)
+        page.get_by_text("You are the host.").wait_for(timeout=PAGE_MS)
         seen = fit_of(page)
         flips = page.evaluate("window.__flips")
         ok(f"the host's page at 390 by 750 (try {attempt}): settled, the frame in view, a scroll reaching the rest, its scale changing only a few times",
@@ -1914,7 +1934,7 @@ def yes_with_check_ins_waiting(browser, errors: list[str]) -> None:
         page.wait_for_timeout(1500)
         id_box(page).fill(sid)
         button(page, "Create New Session" if create else "Connect to Session").click()
-        page.get_by_text("You are the host." if create else "You are viewing it.").wait_for(timeout=8000)
+        page.get_by_text("You are the host." if create else "You are viewing it.").wait_for(timeout=PAGE_MS)
         return page
 
     for attempt in (1, 2):
@@ -1957,7 +1977,7 @@ def box_cleared(browser, errors: list[str]) -> None:
     page.wait_for_timeout(1500)
     id_box(page).fill("CLEARED")
     button(page, "Create New Session").click()
-    page.get_by_text("You are the host.").wait_for(timeout=8000)
+    page.get_by_text("You are the host.").wait_for(timeout=PAGE_MS)
     warning = page.get_by_role("spinbutton", name="Time Left Warning (minutes)")
 
     def enter(box, text: str) -> None:
@@ -1973,7 +1993,7 @@ def box_cleared(browser, errors: list[str]) -> None:
     seen = (clock(page)["limit"], limit_box(page).input_value(), warning.input_value())
     ok("both cleared: blank, no limit on the panel", seen == ("none", "", ""), seen)
     page.reload()
-    page.get_by_text("You are the host.").wait_for(timeout=8000)
+    page.get_by_text("You are the host.").wait_for(timeout=PAGE_MS)
     page.wait_for_timeout(1500)
     seen = (clock(page)["limit"], limit_box(page).input_value(), warning.input_value())
     ok("still blank after a reload", seen == ("none", "", ""), seen)
@@ -2000,7 +2020,7 @@ def button_colours(browser, errors: list[str], shot) -> None:
         page.wait_for_timeout(1500)
         id_box(page).fill(sid)
         button(page, "Create New Session" if create else "Connect to Session").click()
-        page.get_by_text("You are the host." if create else "You are viewing it.").wait_for(timeout=8000)
+        page.get_by_text("You are the host." if create else "You are viewing it.").wait_for(timeout=PAGE_MS)
         page.wait_for_timeout(800)
         return page
 
@@ -2136,7 +2156,7 @@ def button_labels_and_lines(browser, errors: list[str], shot) -> None:
         page.wait_for_timeout(1500)
         id_box(page).fill(sid)
         button(page, "Create New Session" if create else "Connect to Session").click()
-        page.get_by_text("You are the host." if create else "You are viewing it.").wait_for(timeout=8000)
+        page.get_by_text("You are the host." if create else "You are viewing it.").wait_for(timeout=PAGE_MS)
         page.wait_for_timeout(800)
         return page
 
@@ -2152,8 +2172,7 @@ def button_labels_and_lines(browser, errors: list[str], shot) -> None:
     start = contexts[0].new_page()
     start.on("pageerror", lambda error: errors.append(f"labels: {error}"))
     start.goto(profile_url)
-    start.locator('[data-testid="stApp"]').wait_for()
-    start.wait_for_timeout(1500)
+    arrived(start)
     seen = start.evaluate(_BUTTONS_SEEN)
     ok("the start screen: every button bold, its line 2 px", all_bold(seen) and all(b["border"] == 2 for b in seen) and len(seen) == 2, seen)
     shot(start, "19-buttons-start.png")
