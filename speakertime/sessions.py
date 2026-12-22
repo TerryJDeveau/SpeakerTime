@@ -49,6 +49,7 @@ The rules (Terry, 2026-10-30):
 from __future__ import annotations
 
 import json
+import math
 import os
 import secrets
 import sys
@@ -72,6 +73,15 @@ A dropped connection that comes back within it (Streamlit reconnects a page
 by itself) never offers the host's role to anyone. Its page checks in once a
 second while shown (``web.CHECK_IN_S``).
 """
+
+COMMANDS = ("start", "stop", "reset", "limit", "warning")
+"""What the host's buttons and boxes ask for (``Registry.control``, ``Registry.commands``)."""
+
+COMMANDS_MOST = 500
+"""The most commands taken from a page at once."""
+
+QUEUES_MOST = 8
+"""How many pages' last commands applied a session remembers (``Session.applied``)."""
 
 FORGET_PAGE_S = 120.0
 """A viewer's page that is neither connected nor heard from for this long is taken off the session's list."""
@@ -223,6 +233,12 @@ class Session:
     """The warning's colour: AUTO (Terry's rule) or a name of ``colours.WARNING_CANDIDATES``."""
     buzz_until: float = 0.0
     """While the clock is before this, the host's Buzzer is held (``Registry.buzz``)."""
+    reign: str = field(default_factory=lambda: _new_reign())
+    """Differs for each holder of the host's role (it changes with the token): a page's kept commands are for the reign they were given in."""
+    commanded: float = 0.0
+    """When the timer's last command took effect, or the reign began: a command given earlier, arriving late, counts from here."""
+    applied: dict[str, int] = field(default_factory=dict)
+    """The number of the last command applied from each page's queue (``Registry.commands``)."""
 
     def settings(self) -> Settings:
         """What the host has set, as remembered (``Settings``)."""
@@ -268,6 +284,12 @@ class Shown:
     """The warning's colour as chosen: AUTO or a name of ``colours.WARNING_CANDIDATES``."""
     buzzing: bool
     """Whether the host's Buzzer is held."""
+    now: float
+    """The server's clock at this moment, from which a page reckons when a command was given."""
+    reign: str
+    """``Session.reign``."""
+    applied: dict[str, int]
+    """``Session.applied``: a page drops the commands it keeps once they are here."""
 
     def for_script(self) -> dict[str, object]:
         """What the page's script needs to run the clock (``web._HUB_JS``): the limit and the warning in whole seconds (None for none), and the colours as drawn."""
@@ -278,6 +300,9 @@ class Shown:
             "warning": limit_seconds(self.warning),
             "version": self.version,
             "buzz": self.buzzing,
+            "now": self.now,
+            "reign": self.reign,
+            "applied": dict(self.applied),
             "sizes": dict(self.sizes),
             "look": {
                 "theme": self.theme,
@@ -305,6 +330,10 @@ class Checked:
     shown: Shown
     token: str | None
     """The session's token, given to the page that became its host in this check-in (its own token was the session's and the host had gone); None otherwise."""
+
+
+def _new_reign() -> str:
+    return secrets.token_hex(6)
 
 
 def _new_token() -> str:
@@ -532,7 +561,12 @@ class Registry:
         session.host = page
         session.host_tab = tab
         session.host_seen = now
-        session.token = token or _new_token()
+        if token is None:
+            session.token = _new_token()
+            session.reign = _new_reign()
+            session.commanded = now
+        else:
+            session.token = token
         session.viewers.pop(page, None)
         session.buzz_until = 0.0  # a page that has just become the host holds no Buzzer
         if mode in MODES:
@@ -568,6 +602,9 @@ class Registry:
             warning=session.warning,
             warning_colour=session.warning_colour,
             buzzing=now < session.buzz_until,
+            now=now,
+            reign=session.reign,
+            applied=dict(session.applied),
         )
 
     # -- what pages do ------------------------------------------------------
@@ -595,7 +632,7 @@ class Registry:
                 sid = ids.random_id(lambda candidate: candidate in self._sessions or candidate in self._remembered)
             session = self._sessions.get(sid)
             if session is None:
-                session = Session(sid=sid, token=_new_token(), attended=now)
+                session = Session(sid=sid, token=_new_token(), attended=now, commanded=now)
                 before = self._remembered.get(sid)
                 if before is not None:
                     session.apply(before)
@@ -735,6 +772,7 @@ class Registry:
             if session.host == page:
                 session.host = None
                 session.token = _new_token()
+                session.reign = _new_reign()
                 session.buzz_until = 0.0
                 session.version += 1
 
@@ -747,27 +785,84 @@ class Registry:
         with self._lock:
             now = self._clock()
             session = self._host_session(sid, page)
-            timer = session.timer
-            if action == "start":
-                changed = timer.start(now)
-            elif action == "stop":
-                changed = timer.stop(now)
-            elif action == "reset":
-                changed = timer.reset(now)
-            elif action == "limit":
-                changed = timer.set_limit(value)
-            elif action == "warning":
-                warning = limit_minutes(value)
-                changed = warning != session.warning
-                session.warning = warning
-            else:
-                raise ValueError(f"no such action: {action!r}")
+            self._act(session, action, value, now)
             session.host_seen = now
             session.attended = now
-            if changed:
-                session.version += 1
-                if action in ("limit", "warning"):
-                    self._remember(session)
+
+    def commands(self, sid: str, page: str, queue: object, kept: object) -> None:
+        """The host's commands as its page keeps them until they are confirmed: each applied once, in order, as of when it was given.
+
+        Terry, 2026-12-22: the host's controls go on working while its page is
+        cut off, and a Stop counts from the moment it was pressed. The page
+        numbers its commands from 1 in a ``queue`` of its own (a random id)
+        and sends all it keeps, again and again, until ``Shown.applied`` says
+        that they are done, so what comes twice is passed over. ``kept``: a
+        list of {"n", "action", "value", "when"}, "when" by this registry's
+        clock as the page reckons it (``Shown.now``). It is taken no later than
+        now, and no earlier than the timer's last command, so that no timer is
+        ever moved to before it was started.
+
+        Refused for a page that does not host ``sid``; ValueError, with nothing
+        applied, for anything malformed, since it comes from a browser.
+        """
+        if not isinstance(queue, str) or not 0 < len(queue) <= 64:
+            raise ValueError("no queue named")
+        commands = self._read_commands(kept)
+        with self._lock:
+            now = self._clock()
+            session = self._host_session(sid, page)
+            last = session.applied.pop(queue, 0)  # and put back as the latest
+            for number, action, value, when in commands:
+                if number > last:
+                    last = number
+                    self._act(session, action, value, min(now, max(when, session.commanded)))
+            session.applied[queue] = last
+            while len(session.applied) > QUEUES_MOST:
+                del session.applied[next(iter(session.applied))]
+            session.host_seen = now
+            session.attended = now
+
+    @staticmethod
+    def _read_commands(kept: object) -> list[tuple[int, str, object, float]]:
+        """What a page sent as its commands, checked, in the order of their numbers."""
+        if not isinstance(kept, list) or len(kept) > COMMANDS_MOST:
+            raise ValueError("not a list of commands")
+        commands = []
+        for one in kept:
+            if not isinstance(one, dict) or one.get("action") not in COMMANDS:
+                raise ValueError(f"not a command: {one!r}")
+            try:
+                number, when = int(one["n"]), float(one["when"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                raise ValueError(f"not a command: {one!r}") from None
+            if not math.isfinite(when):
+                raise ValueError(f"not a command: {one!r}")
+            commands.append((number, one["action"], one.get("value"), when))
+        return sorted(commands, key=lambda command: command[0])
+
+    def _act(self, session: Session, action: str, value: object, at: float) -> None:
+        """One of COMMANDS, taking effect at ``at``."""
+        timer = session.timer
+        if action == "start":
+            changed = timer.start(at)
+        elif action == "stop":
+            changed = timer.stop(at)
+        elif action == "reset":
+            changed = timer.reset(at)
+        elif action == "limit":
+            changed = timer.set_limit(value)
+        elif action == "warning":
+            warning = limit_minutes(value)
+            changed = warning != session.warning
+            session.warning = warning
+        else:
+            raise ValueError(f"no such action: {action!r}")
+        if action in ("start", "stop", "reset"):
+            session.commanded = at
+        if changed:
+            session.version += 1
+            if action in ("limit", "warning"):
+                self._remember(session)
 
     def buzz(self, sid: str, page: str, on: bool) -> None:
         """The host's Buzzer held (``on``) or let go. Refused for a page that does not host ``sid``.

@@ -142,6 +142,28 @@ Spaces, tabs and other characters are ignored, and so is case: "room 5b" and
 in an address is among those ignored (`#`, `&` and `+` were allowed until v1.19),
 so an ID can be written in a link as it stands.
 
+**Who is connected**: the host's page counts the viewers ("2 viewers
+connected."). A viewer's says "The host is connected.", or, with others there
+(v1.23), "The host and 2 other viewers are connected.", kept up to date.
+
+**When the connection fails** (v1.23), as on a venue's overloaded WiFi:
+
+- The host's Start, Stop, Reset, Time Limit and Time Left Warning go on
+  working. Each takes effect on the host's page at once, and is kept there and
+  sent until the server confirms it. It counts from the moment it was pressed,
+  however late it arrives, so every clock ends where it would have been with a
+  good connection. Until then the viewers' clocks run on without it. If someone
+  else has taken the host's role meanwhile, what was kept is dropped, and so it
+  is if the page is reloaded. The sizes, the colours and the Buzzer are not kept.
+- After about 10 seconds the host's page alone says so, in bold red, where it
+  counts the viewers: "Not connected. Your changes will be sent when the
+  connection returns." A phone may do better on mobile data than on the WiFi.
+- A viewer's clock goes on by itself and takes what it missed when it is back.
+  Nothing on its page shows that the connection had gone: Streamlit's own notice
+  and error box are hidden, and nothing is greyed.
+- The server remembers a page that has dropped for an hour, and it comes back as
+  it was; after longer it goes back to its session by itself.
+
 **If the host's window closes** or loses its connection, the session keeps
 running as if nothing happened. After about 10 seconds every viewer is offered
 **Assume Host Role?** (Yes or No). The offer stays up until a host connects,
@@ -263,7 +285,17 @@ python tools/verify_browser.py --chrome
 
 A host and viewers in browsers of their own, through a session's whole life.
 It needs `pip install playwright`; `--chrome` uses the installed Google Chrome,
-and `--shots FOLDER` keeps a screenshot of each screen.
+and `--shots FOLDER` keeps a screenshot of each screen. Its sections run in
+seven groups side by side (about 6 minutes); `--only` runs the ones named, and
+`--one-by-one` all of them in turn.
+
+```bash
+python tools/verify_connection.py --chrome
+```
+
+Pages whose connection is cut, as WiFi switched off does it and as an overloaded
+network does: what the host presses meanwhile, and what anyone sees (about a
+minute).
 
 ## Layout
 
@@ -276,4 +308,4 @@ and `--shots FOLDER` keeps a screenshot of each screen.
 | `speakertime/shared.py` | helpers copied from ratesplot, meant for the shared library planned for it and NG_analysis |
 | `speakertime/web.py` | the page (Streamlit), the clock and pop-out scripts, and the cookies |
 | `streamlit_app.py` | the entry point Streamlit runs |
-| `tools/` | the three checks above |
+| `tools/` | the four checks above |

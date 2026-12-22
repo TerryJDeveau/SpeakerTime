@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from pathlib import Path
 
 from PIL import Image  # Streamlit needs it, so it is there
@@ -167,8 +168,18 @@ def ok(what: str, condition: bool, detail: object = None) -> None:
         FAILURES.append(what)
 
 
+def there(read) -> object:
+    """``read()`` once it is not None, or None after 3 s: a whole run of the page takes the clock off it for a moment (longer on a busy machine)."""
+    end = time.monotonic() + 3.0
+    while True:
+        value = read()
+        if value is not None or time.monotonic() > end:
+            return value
+        time.sleep(0.05)
+
+
 def clock(page: Page) -> dict | None:
-    return page.evaluate(_CLOCK_TEXTS)
+    return there(lambda: page.evaluate(_CLOCK_TEXTS))
 
 
 def id_box(page: Page):
@@ -222,228 +233,240 @@ def start_server() -> tuple[subprocess.Popen, str]:
     return server, url
 
 
-def run(url: str, launch: dict, shots: Path | None) -> None:
+def first_pages(browser, errors: list[str], shot) -> None:
+    """1 to 11 and what follows on the same three pages: the screens, the host's rules, the pop-out, sizes, modes, colours and the warning."""
+    # Tall enough that these pages keep their full size: the fit to a window is fitted_to_the_window's to check.
+    contexts = {name: browser.new_context(viewport=size) for name, size in
+                [("A", {"width": 800, "height": 1500}), ("B", {"width": 420, "height": 1500}), ("C", {"width": 420, "height": 1500})]}
+
+    def open_page(name: str) -> Page:
+        page = contexts[name].new_page()
+        page.on("pageerror", lambda error: errors.append(f"{name}: {error}"))
+        page.goto(profile_url)
+        page.locator('[data-testid="stApp"]').wait_for()
+        page.wait_for_timeout(1500)
+        return page
+
+    # 1. C connects to a session not yet created: pending, a spinner, Cancel.
+    c = open_page("C")
+    shot(c, "1-start.png")
+    id_box(c).fill("Talk 1")
+    button(c, "Connect to Session").click()
+    c.get_by_text("Please wait, connection pending").wait_for()
+    ok("pending screen shown", True)
+    spin = c.locator(".speakertime-spinner").evaluate("(e) => getComputedStyle(e).animationName")
+    ok("its spinner turns", spin == "speakertime-spin", spin)
+    shot(c, "2-pending.png")
+    button(c, "Cancel").click()
+    button(c, "Connect to Session").wait_for()
+    ok("Cancel: the start screen, the ID as read in the box", id_box(c).input_value() == "TALK1", id_box(c).input_value())
+    button(c, "Connect to Session").click()
+    c.get_by_text("Please wait, connection pending").wait_for()
+
+    # 2. A creates " talk 1 " (spaces and case ignored): C joins by itself.
+    a = open_page("A")
+    id_box(a).fill(" talk 1 ")
+    button(a, "Create New Session").click()
+    a.get_by_text("You are the host.").wait_for()
+    began = time.monotonic()
+    c.get_by_text("You are viewing it.").wait_for(timeout=5000)
+    ok("the waiting page joined by itself", True, f"{(time.monotonic() - began) * 1000:.0f} ms")
+
+    # 3. B: the ID taken, one too long, one with nothing usable; then a viewer.
+    b = open_page("B")
+    id_box(b).fill("TALK1")
+    button(b, "Create New Session").click()
+    b.get_by_text("already has a host").wait_for()
+    ok("Create New Session refused for an ID with a host", True)
+    id_box(b).fill("abcdefghij klmnopqrstu")
+    button(b, "Connect to Session").click()
+    b.get_by_text("at most 20 characters").wait_for()
+    ok("21 characters refused", True)
+    id_box(b).fill("$$$")
+    button(b, "Connect to Session").click()
+    b.get_by_text("can be part of a session ID").wait_for()
+    ok("an ID of nothing usable refused", True)
+    id_box(b).fill("talk1")
+    button(b, "Connect to Session").click()
+    b.get_by_text("You are viewing it.").wait_for()
+
+    # 4. The Time Limit to a tenth; Start; every screen agrees, and goes red past the limit.
+    limit_box(a).fill("0.1")
+    limit_box(a).press("Enter")
+    a.wait_for_timeout(800)
+    button(a, "Start").click()
+    a.wait_for_timeout(3300)
+    texts = [clock(a), clock(b), clock(c)]
+    ok("3 s in: all agree", texts[0]["elapsed"] == "0:03" and texts[0] == texts[1] == texts[2], texts)
+    ok("3 s in: Time Remaining, plain", (texts[0]["label"], texts[0]["over"], texts[0]["blink"]) == ("Time Remaining", False, False))
+    a.wait_for_timeout(4000)
+    texts = [clock(a), clock(b), clock(c)]
+    ok("past the limit: negative, red and blinking everywhere, the label Overtime",
+       all(t["remaining"].startswith("−") and t["over"] and t["blink"] and t["label"] == "Overtime" for t in texts)
+       and texts[0] == texts[1] == texts[2], texts)
+    # Zero and below by the figures as shown (Terry, 2026-11-01: red and blinking at zero, Overtime only below it).
+    rules = a.evaluate(_TEXTS_AT, [[5.5, 6, "clock"], [6.2, 6, "clock"], [7, 6, "clock"], [5, 6, "minutes"],
+                                   [6, 6, "minutes"], [11.9, 6, "minutes"], [12, 6, "minutes"], [100, None, "clock"]])
+    ok("out at zero, over below it, in both ways; never out with no limit", rules == [
+        ["0:01", False, False], ["0:00", True, False], ["−0:01", True, True], ["0.1", False, False],
+        ["0.0", True, False], ["0.0", True, False], ["−0.1", True, True], ["0:00", False, False]], rules)
+    shot(a, "3-host.png")
+    shot(b, "4-viewer.png")
+    limit_box(a).fill("2.25")
+    limit_box(a).press("Enter")
+    a.wait_for_timeout(800)
+    rounded = settled(lambda: limit_box(a).input_value(), "2.3")
+    ok("2.25 minutes kept as 2.3", rounded == "2.3", rounded)
+    a.wait_for_timeout(1200)
+    ok("a new limit reaches the viewers", clock(b)["limit"] == "2:18", clock(b))
+
+    # 5. The host reloads: the host again by the cookie, with nothing typed; nobody saw a hostless moment.
+    a.reload()
+    a.get_by_text("You are the host.").wait_for(timeout=8000)
+    ok("a reloaded host is the host again", True)
+    restored = settled(lambda: limit_box(a).input_value(), "2.3")
+    ok("its Time Limit box as it was", restored == "2.3", restored)
+    a.wait_for_timeout(1500)
+    texts = [clock(a), clock(b), clock(c)]
+    ok("all agree after the reload", texts[0] == texts[1] == texts[2], texts)
+    ok("no viewer was offered the host's role", "Assume Host Role" not in main_text(b))
+
+    # 6. A viewer reloads: a viewer again by itself.
+    c.reload()
+    c.get_by_text("You are viewing it.").wait_for(timeout=8000)
+    ok("a reloaded viewer reconnects", True)
+
+    # 7. The host's window closes: after the grace, the viewers are offered the role; the timers run on.
+    a.close()
+    closed = time.monotonic()
+    b.get_by_text("Assume Host Role?").wait_for(timeout=(HOST_GRACE_S + 10) * 1000)
+    ok("the offer comes after the grace", time.monotonic() - closed >= HOST_GRACE_S - 1.5,
+       f"{time.monotonic() - closed:.1f} s")
+    before = clock(b)["elapsed"]
+    b.wait_for_timeout(2100)
+    ok("the timers run on without a host", clock(b)["elapsed"] != before, [before, clock(b)["elapsed"]])
+    shot(b, "5-offer.png")
+    button(b, "No").click()
+    b.get_by_text("You answered No").wait_for()
+    b.wait_for_timeout(2500)
+    ok("the offer stays after No", "Assume Host Role?" in main_text(b))
+    button(c, "Yes").click()
+    c.get_by_text("You are the host.").wait_for(timeout=5000)
+    ok("Yes: the host", True)
+    b.wait_for_timeout(2500)
+    ok("the offer goes once a host connects", "Assume Host Role?" not in main_text(b))
+
+    # 8. The creator comes back while C hosts: a viewer (C's Yes made a new host token).
+    a = open_page("A")
+    a.get_by_text("You are viewing it.").wait_for(timeout=8000)
+    ok("a creator who comes back while another hosts views", True)
+    button(c, "Stop").click()
+    a.wait_for_timeout(2200)
+    first = [clock(a), clock(b), clock(c)]
+    a.wait_for_timeout(2000)
+    later = [clock(a), clock(b), clock(c)]
+    ok("Stop: all agree and hold", first == later and later[0] == later[1] == later[2], later)
+    button(c, "Reset").click()
+    a.wait_for_timeout(2200)
+    ok("Reset reaches the viewers", clock(a)["elapsed"] == "0:00", clock(a))
+
+    # 9. Leave Session forgets: a reload then lands on the start screen.
+    button(b, "Leave Session").click()
+    button(b, "Connect to Session").wait_for()
+    b.reload()
+    button(b, "Connect to Session").wait_for(timeout=8000)
+    b.wait_for_timeout(1500)
+    ok("after Leave Session a reload does not reconnect", "Reconnected" not in main_text(b))
+
+    # 9b. Leave Session gives up the host's key (Terry, 2026-12-18): the host's cookie no longer holds it, and back by
+    # Connect to Session with nobody hosting, the old host is a viewer offered the role; only its own Yes makes it host.
+    held = lambda: c.evaluate("decodeURIComponent((document.cookie.match(/(?:^|; )speakertime_hosts=([^;]*)/) || [, ''])[1])")
+    ok("the host's cookie holds the session's key while hosting", "TALK1" in held(), held())
+    button(c, "Leave Session").click()
+    button(c, "Connect to Session").wait_for()
+    seen = settled(lambda: "TALK1" in held(), False, 3.0)
+    ok("Leave Session: the host's cookie no longer holds it", seen is False, held())
+    c.wait_for_timeout(1500)
+    id_box(c).fill("TALK1")
+    button(c, "Connect to Session").click()
+    c.get_by_text("You are viewing it.").wait_for(timeout=8000)
+    button(c, "Yes").wait_for(timeout=8000)
+    ok("back by Connect to Session, nobody hosting: a viewer, offered the role", "You are the host." not in main_text(c))
+    button(c, "Yes").click()
+    c.get_by_text("You are the host.").wait_for(timeout=8000)
+    ok("its own Yes: the host again, its cookie holding the new key", settled(lambda: "TALK1" in held(), True, 3.0) is True, held())
+
+    # 10. The pop-out: a window of its own, ticking, following a Stop.
+    button(c, "Start").click()
+    c.wait_for_timeout(1200)
+    try:
+        with contexts["C"].expect_page(timeout=5000) as popped:
+            c.evaluate(_CLICK_POP)
+        pip = popped.value
+    except Exception as error:  # noqa: BLE001 - reported as the check's failure
+        pip = None
+        ok("the pop-out opens", False, str(error))
+    if pip is not None:
+        ok("the pop-out opens", True)
+        c.wait_for_timeout(1500)
+        first = pip.locator('[data-v="elapsed"]').text_content()
+        c.wait_for_timeout(2000)
+        later = pip.locator('[data-v="elapsed"]').text_content()
+        ok("the pop-out ticks", first != later, [first, later])
+        shot(pip, "6-popout.png")
+        button(c, "Stop").click()
+        c.wait_for_timeout(1500)
+        first = pip.locator('[data-v="elapsed"]').text_content()
+        c.wait_for_timeout(1500)
+        ok("the pop-out follows a Stop",
+           first == pip.locator('[data-v="elapsed"]').text_content() == clock(c)["elapsed"], [first, clock(c)])
+        ok("its button now closes it", c.evaluate(_POP_LABEL) == "Close the pop-out")
+
+        # 11. The pop-out's kick brings check-ins (the page's own timer may be slowed while hidden),
+        # rerunning the fragment only: the clock is not rebuilt. Stopped, every check-in still arrives.
+        alone = c.evaluate(_COUNT_CHECK_INS, False)
+        kicked = c.evaluate(_COUNT_CHECK_INS, True)
+        ok("stopped, each check-in reaches the script (about 4 in 4 s)", 3 <= alone["checkIns"] <= 6 and alone["clockKept"], alone)
+        ok("the kick brings more, the clock kept", kicked["checkIns"] > alone["checkIns"] + 3 and kicked["clockKept"], kicked)
+
+        a_pip = sizes_and_modes(a, b, c, pip, shot)
+        viewer_popout_kept(a, c, a_pip)
+        colours_and_warning(a, c, a_pip)
+
+
+# The sections, in groups that may run side by side, each group in a process with a server and a browser of its own: about even in time.
+GROUPS = [
+    ["button_colours"],
+    ["day_and_night"],
+    ["fitted_to_the_window", "box_cleared"],
+    ["first_pages", "host_row_and_link"],
+    ["frame_minimum_and_recovery", "join_link"],
+    ["host_line_in_popout", "windows_of_one_browser", "popups_of_one_browser"],
+    ["buzzer_held", "buzzer_silent", "yes_with_check_ins_waiting", "button_labels_and_lines"],
+]
+WITHOUT_SHOTS = {"windows_of_one_browser", "buzzer_silent", "join_link", "frame_minimum_and_recovery", "yes_with_check_ins_waiting", "box_cleared"}
+
+
+def run(url: str, launch: dict, shots: Path | None, sections: list[str]) -> None:
     global profile_url
     profile_url = url
+
     def shot(page: Page, name: str) -> None:
         if shots is not None:
             page.screenshot(path=str(shots / name))
 
     with sync_playwright() as p:
         browser = p.chromium.launch(**launch)
-        # Tall enough that these pages keep their full size: the fit to a window is fitted_to_the_window's to check.
-        contexts = {name: browser.new_context(viewport=size) for name, size in
-                    [("A", {"width": 800, "height": 1500}), ("B", {"width": 420, "height": 1500}), ("C", {"width": 420, "height": 1500})]}
         errors: list[str] = []
-
-        def open_page(name: str) -> Page:
-            page = contexts[name].new_page()
-            page.on("pageerror", lambda error: errors.append(f"{name}: {error}"))
-            page.goto(url)
-            page.locator('[data-testid="stApp"]').wait_for()
-            page.wait_for_timeout(1500)
-            return page
-
-        # 1. C connects to a session not yet created: pending, a spinner, Cancel.
-        c = open_page("C")
-        shot(c, "1-start.png")
-        id_box(c).fill("Talk 1")
-        button(c, "Connect to Session").click()
-        c.get_by_text("Please wait, connection pending").wait_for()
-        ok("pending screen shown", True)
-        spin = c.locator(".speakertime-spinner").evaluate("(e) => getComputedStyle(e).animationName")
-        ok("its spinner turns", spin == "speakertime-spin", spin)
-        shot(c, "2-pending.png")
-        button(c, "Cancel").click()
-        button(c, "Connect to Session").wait_for()
-        ok("Cancel: the start screen, the ID as read in the box", id_box(c).input_value() == "TALK1", id_box(c).input_value())
-        button(c, "Connect to Session").click()
-        c.get_by_text("Please wait, connection pending").wait_for()
-
-        # 2. A creates " talk 1 " (spaces and case ignored): C joins by itself.
-        a = open_page("A")
-        id_box(a).fill(" talk 1 ")
-        button(a, "Create New Session").click()
-        a.get_by_text("You are the host.").wait_for()
-        began = time.monotonic()
-        c.get_by_text("You are viewing it.").wait_for(timeout=5000)
-        ok("the waiting page joined by itself", True, f"{(time.monotonic() - began) * 1000:.0f} ms")
-
-        # 3. B: the ID taken, one too long, one with nothing usable; then a viewer.
-        b = open_page("B")
-        id_box(b).fill("TALK1")
-        button(b, "Create New Session").click()
-        b.get_by_text("already has a host").wait_for()
-        ok("Create New Session refused for an ID with a host", True)
-        id_box(b).fill("abcdefghij klmnopqrstu")
-        button(b, "Connect to Session").click()
-        b.get_by_text("at most 20 characters").wait_for()
-        ok("21 characters refused", True)
-        id_box(b).fill("$$$")
-        button(b, "Connect to Session").click()
-        b.get_by_text("can be part of a session ID").wait_for()
-        ok("an ID of nothing usable refused", True)
-        id_box(b).fill("talk1")
-        button(b, "Connect to Session").click()
-        b.get_by_text("You are viewing it.").wait_for()
-
-        # 4. The Time Limit to a tenth; Start; every screen agrees, and goes red past the limit.
-        limit_box(a).fill("0.1")
-        limit_box(a).press("Enter")
-        a.wait_for_timeout(800)
-        button(a, "Start").click()
-        a.wait_for_timeout(3300)
-        texts = [clock(a), clock(b), clock(c)]
-        ok("3 s in: all agree", texts[0]["elapsed"] == "0:03" and texts[0] == texts[1] == texts[2], texts)
-        ok("3 s in: Time Remaining, plain", (texts[0]["label"], texts[0]["over"], texts[0]["blink"]) == ("Time Remaining", False, False))
-        a.wait_for_timeout(4000)
-        texts = [clock(a), clock(b), clock(c)]
-        ok("past the limit: negative, red and blinking everywhere, the label Overtime",
-           all(t["remaining"].startswith("−") and t["over"] and t["blink"] and t["label"] == "Overtime" for t in texts)
-           and texts[0] == texts[1] == texts[2], texts)
-        # Zero and below by the figures as shown (Terry, 2026-11-01: red and blinking at zero, Overtime only below it).
-        rules = a.evaluate(_TEXTS_AT, [[5.5, 6, "clock"], [6.2, 6, "clock"], [7, 6, "clock"], [5, 6, "minutes"],
-                                       [6, 6, "minutes"], [11.9, 6, "minutes"], [12, 6, "minutes"], [100, None, "clock"]])
-        ok("out at zero, over below it, in both ways; never out with no limit", rules == [
-            ["0:01", False, False], ["0:00", True, False], ["−0:01", True, True], ["0.1", False, False],
-            ["0.0", True, False], ["0.0", True, False], ["−0.1", True, True], ["0:00", False, False]], rules)
-        shot(a, "3-host.png")
-        shot(b, "4-viewer.png")
-        limit_box(a).fill("2.25")
-        limit_box(a).press("Enter")
-        a.wait_for_timeout(800)
-        rounded = settled(lambda: limit_box(a).input_value(), "2.3")
-        ok("2.25 minutes kept as 2.3", rounded == "2.3", rounded)
-        a.wait_for_timeout(1200)
-        ok("a new limit reaches the viewers", clock(b)["limit"] == "2:18", clock(b))
-
-        # 5. The host reloads: the host again by the cookie, with nothing typed; nobody saw a hostless moment.
-        a.reload()
-        a.get_by_text("You are the host.").wait_for(timeout=8000)
-        ok("a reloaded host is the host again", True)
-        restored = settled(lambda: limit_box(a).input_value(), "2.3")
-        ok("its Time Limit box as it was", restored == "2.3", restored)
-        a.wait_for_timeout(1500)
-        texts = [clock(a), clock(b), clock(c)]
-        ok("all agree after the reload", texts[0] == texts[1] == texts[2], texts)
-        ok("no viewer was offered the host's role", "Assume Host Role" not in main_text(b))
-
-        # 6. A viewer reloads: a viewer again by itself.
-        c.reload()
-        c.get_by_text("You are viewing it.").wait_for(timeout=8000)
-        ok("a reloaded viewer reconnects", True)
-
-        # 7. The host's window closes: after the grace, the viewers are offered the role; the timers run on.
-        a.close()
-        closed = time.monotonic()
-        b.get_by_text("Assume Host Role?").wait_for(timeout=(HOST_GRACE_S + 10) * 1000)
-        ok("the offer comes after the grace", time.monotonic() - closed >= HOST_GRACE_S - 1.5,
-           f"{time.monotonic() - closed:.1f} s")
-        before = clock(b)["elapsed"]
-        b.wait_for_timeout(2100)
-        ok("the timers run on without a host", clock(b)["elapsed"] != before, [before, clock(b)["elapsed"]])
-        shot(b, "5-offer.png")
-        button(b, "No").click()
-        b.get_by_text("You answered No").wait_for()
-        b.wait_for_timeout(2500)
-        ok("the offer stays after No", "Assume Host Role?" in main_text(b))
-        button(c, "Yes").click()
-        c.get_by_text("You are the host.").wait_for(timeout=5000)
-        ok("Yes: the host", True)
-        b.wait_for_timeout(2500)
-        ok("the offer goes once a host connects", "Assume Host Role?" not in main_text(b))
-
-        # 8. The creator comes back while C hosts: a viewer (C's Yes made a new host token).
-        a = open_page("A")
-        a.get_by_text("You are viewing it.").wait_for(timeout=8000)
-        ok("a creator who comes back while another hosts views", True)
-        button(c, "Stop").click()
-        a.wait_for_timeout(2200)
-        first = [clock(a), clock(b), clock(c)]
-        a.wait_for_timeout(2000)
-        later = [clock(a), clock(b), clock(c)]
-        ok("Stop: all agree and hold", first == later and later[0] == later[1] == later[2], later)
-        button(c, "Reset").click()
-        a.wait_for_timeout(2200)
-        ok("Reset reaches the viewers", clock(a)["elapsed"] == "0:00", clock(a))
-
-        # 9. Leave Session forgets: a reload then lands on the start screen.
-        button(b, "Leave Session").click()
-        button(b, "Connect to Session").wait_for()
-        b.reload()
-        button(b, "Connect to Session").wait_for(timeout=8000)
-        b.wait_for_timeout(1500)
-        ok("after Leave Session a reload does not reconnect", "Reconnected" not in main_text(b))
-
-        # 9b. Leave Session gives up the host's key (Terry, 2026-12-18): the host's cookie no longer holds it, and back by
-        # Connect to Session with nobody hosting, the old host is a viewer offered the role; only its own Yes makes it host.
-        held = lambda: c.evaluate("decodeURIComponent((document.cookie.match(/(?:^|; )speakertime_hosts=([^;]*)/) || [, ''])[1])")
-        ok("the host's cookie holds the session's key while hosting", "TALK1" in held(), held())
-        button(c, "Leave Session").click()
-        button(c, "Connect to Session").wait_for()
-        seen = settled(lambda: "TALK1" in held(), False, 3.0)
-        ok("Leave Session: the host's cookie no longer holds it", seen is False, held())
-        c.wait_for_timeout(1500)
-        id_box(c).fill("TALK1")
-        button(c, "Connect to Session").click()
-        c.get_by_text("You are viewing it.").wait_for(timeout=8000)
-        button(c, "Yes").wait_for(timeout=8000)
-        ok("back by Connect to Session, nobody hosting: a viewer, offered the role", "You are the host." not in main_text(c))
-        button(c, "Yes").click()
-        c.get_by_text("You are the host.").wait_for(timeout=8000)
-        ok("its own Yes: the host again, its cookie holding the new key", "TALK1" in held(), held())
-
-        # 10. The pop-out: a window of its own, ticking, following a Stop.
-        button(c, "Start").click()
-        c.wait_for_timeout(1200)
-        try:
-            with contexts["C"].expect_page(timeout=5000) as popped:
-                c.evaluate(_CLICK_POP)
-            pip = popped.value
-        except Exception as error:  # noqa: BLE001 - reported as the check's failure
-            pip = None
-            ok("the pop-out opens", False, str(error))
-        if pip is not None:
-            ok("the pop-out opens", True)
-            c.wait_for_timeout(1500)
-            first = pip.locator('[data-v="elapsed"]').text_content()
-            c.wait_for_timeout(2000)
-            later = pip.locator('[data-v="elapsed"]').text_content()
-            ok("the pop-out ticks", first != later, [first, later])
-            shot(pip, "6-popout.png")
-            button(c, "Stop").click()
-            c.wait_for_timeout(1500)
-            first = pip.locator('[data-v="elapsed"]').text_content()
-            c.wait_for_timeout(1500)
-            ok("the pop-out follows a Stop",
-               first == pip.locator('[data-v="elapsed"]').text_content() == clock(c)["elapsed"], [first, clock(c)])
-            ok("its button now closes it", c.evaluate(_POP_LABEL) == "Close the pop-out")
-
-            # 11. The pop-out's kick brings check-ins (the page's own timer may be slowed while hidden),
-            # rerunning the fragment only: the clock is not rebuilt. Stopped, every check-in still arrives.
-            alone = c.evaluate(_COUNT_CHECK_INS, False)
-            kicked = c.evaluate(_COUNT_CHECK_INS, True)
-            ok("stopped, each check-in reaches the script (about 4 in 4 s)", 3 <= alone["checkIns"] <= 6 and alone["clockKept"], alone)
-            ok("the kick brings more, the clock kept", kicked["checkIns"] > alone["checkIns"] + 3 and kicked["clockKept"], kicked)
-
-            a_pip = sizes_and_modes(a, b, c, pip, shot)
-            viewer_popout_kept(a, c, a_pip)
-            colours_and_warning(a, c, a_pip)
-        windows_of_one_browser(browser, errors)
-        popups_of_one_browser(browser, errors, shot)
-        buzzer_held(browser, errors, shot)
-        buzzer_silent(browser, errors)
-        fitted_to_the_window(browser, errors, shot)
-        host_line_in_popout(browser, errors, shot)
-        join_link(browser, errors)
-        day_and_night(browser, errors, shot)
-        host_row_and_link(browser, errors, shot)
-        frame_minimum_and_recovery(browser, errors)
-        yes_with_check_ins_waiting(browser, errors)
-        box_cleared(browser, errors)
-        button_colours(browser, errors, shot)
-        button_labels_and_lines(browser, errors, shot)
-
+        for name in sections:
+            began = time.monotonic()
+            section = globals()[name]
+            try:
+                section(browser, errors) if name in WITHOUT_SHOTS else section(browser, errors, shot)
+            except Exception as error:  # noqa: BLE001 - a section that stops is a failure, and the others go on
+                lines = [frame.lineno for frame in traceback.extract_tb(error.__traceback__) if frame.filename == __file__]
+                ok(f"{name} ran to its end", False, f"{type(error).__name__}, by lines {lines}: {str(error)[:300]}")
+            print(f"     {name}: {time.monotonic() - began:.0f} s")
         ok("no script errors on any page", not errors, errors)
         browser.close()
 
@@ -2175,6 +2198,18 @@ profile_url = ""
 """The page's address, for windows_of_one_browser, popups_of_one_browser and buzzer_held (set by run)."""
 
 
+def side_by_side() -> int:
+    """The groups at once, each a run of this script with --only and the same other arguments; what each says is printed when it ends."""
+    runs = [subprocess.Popen([sys.executable, "-u", __file__, *sys.argv[1:], "--only", ",".join(group)],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace") for group in GROUPS]
+    said = [one.communicate()[0] for one in runs]
+    print("".join(said), end="")
+    failed = sum(text.startswith("FAIL ") for one in said for text in one.splitlines())
+    passed = sum(text.startswith("ok   ") for one in said for text in one.splitlines())
+    print(f"{passed} of {passed + failed} checks passed")
+    return 1 if any(one.returncode for one in runs) else 0
+
+
 def main() -> int:
     # The details print the figures' minus sign (U+2212), which Windows' console code page (cp1252) cannot encode.
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -2184,7 +2219,12 @@ def main() -> int:
     parser.add_argument("--executable", help="the browser to use")
     parser.add_argument("--headed", action="store_true", help="show the browsers")
     parser.add_argument("--shots", type=Path, help="keep a screenshot of each screen in this folder")
+    parser.add_argument("--only", help="these sections alone, with commas, one after another: " + ", ".join(name for group in GROUPS for name in group))
+    parser.add_argument("--one-by-one", action="store_true", help="every section in one process, not the groups side by side")
     args = parser.parse_args()
+    sections = args.only.split(",") if args.only else [name for group in GROUPS for name in group]
+    if not args.only and not args.one_by_one:
+        return side_by_side()
     launch: dict = {"headless": not args.headed}
     if args.chrome:
         launch["channel"] = "chrome"
@@ -2197,7 +2237,7 @@ def main() -> int:
     if url is None:
         server, url = start_server()
     try:
-        run(url, launch, args.shots)
+        run(url, launch, args.shots, sections)
     finally:
         if server is not None:
             server.terminate()

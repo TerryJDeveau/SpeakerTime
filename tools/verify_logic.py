@@ -707,7 +707,72 @@ def buzzer_checks() -> None:
     check("never remembered with the settings", "buzz" in json.dumps(asdict(reg.remembered("BZ"))), False)
 
 
+def kept_command_checks() -> None:
+    """v1.23: the host's commands kept by its page while it is cut off: each applied once, in order, as of when it was given (Terry, 2026-12-22)."""
+    clock = Clock()
+    on = {"H", "V"}
+    reg = Registry(clock=clock, connected=lambda page: page in on)
+    _, token, _ = reg.create("KEPT", "H")
+    reg.join("KEPT", "V", None)
+
+    def kept(*commands: tuple) -> list[dict]:
+        return [{"n": n, "action": action, "value": value, "when": when} for n, action, value, when in commands]
+
+    def refused(call, error) -> bool:
+        try:
+            call()
+        except error:
+            return True
+        return False
+
+    zero = reg.shown("KEPT").now
+    clock.step(10)
+    reg.commands("KEPT", "H", "q", kept((1, "start", None, zero + 10)))
+    check("a start as it is given", (reg.shown("KEPT").running, reg.shown("KEPT").elapsed), (True, 0.0))
+    check("confirmed to the page, in the script's reading too", (reg.shown("KEPT").applied, reg.shown("KEPT").for_script()["applied"]), ({"q": 1}, {"q": 1}))
+    clock.step(60)  # cut off for a minute; Stop pressed 20 s in, a new limit after it
+    late = kept((1, "start", None, zero + 10), (3, "limit", "41", zero + 35), (2, "stop", None, zero + 30))
+    reg.commands("KEPT", "H", "q", late)
+    shown = reg.shown("KEPT")
+    check("a Stop 40 s late counts from its press, the limit with it, whatever their order", (shown.running, shown.elapsed, shown.limit), (False, 20.0, 41.0))
+    version = shown.version
+    reg.commands("KEPT", "H", "q", late)
+    check("sent again: passed over, nothing changed", (reg.shown("KEPT").version, reg.shown("KEPT").elapsed), (version, 20.0))
+    clock.step(30)
+    reg.commands("KEPT", "H", "q", kept((4, "start", None, zero + 80), (5, "stop", None, zero + 85), (6, "start", None, zero + 95)))
+    check("Start, Stop and Start, all late: the time stopped left out", (reg.shown("KEPT").running, reg.shown("KEPT").elapsed), (True, 30.0))
+    reg.commands("KEPT", "H", "q", kept((7, "stop", None, zero + 9999)))
+    check("a time to come: as of now", reg.shown("KEPT").elapsed, 30.0)
+    reg.commands("KEPT", "H", "q", kept((8, "start", None, zero - 500)))
+    check("a time before the last command: from that command on, never earlier", reg.shown("KEPT").elapsed, 0.0 + 30.0)
+    reg.commands("KEPT", "H", "q", kept((9, "reset", None, zero + 100)))
+    check("a Reset", (reg.shown("KEPT").running, reg.shown("KEPT").elapsed), (False, 0.0))
+    check("a viewer's refused", refused(lambda: reg.commands("KEPT", "V", "v", kept((1, "start", None, zero))), Refused), True)
+    for what, queue, bad in [("no queue", None, []), ("no list", "q", "start"), ("an unknown action", "q", kept((10, "end", None, 0.0))),
+                             ("no number", "q", [{"action": "start", "when": 0.0}]), ("no time", "q", kept((10, "start", None, "soon"))),
+                             ("a time not finite", "q", kept((10, "start", None, float("nan"))))]:
+        check(f"refused whole: {what}", refused(lambda: reg.commands("KEPT", "H", queue, bad), ValueError), True)
+    check("and nothing done", (reg.shown("KEPT").running, reg.shown("KEPT").applied["q"]), (False, 9))
+    reign = reg.shown("KEPT").reign
+    on.discard("H")
+    clock.step(HOST_GRACE_S + 1)
+    on.add("H2")
+    reg.join("KEPT", "H2", token)
+    check("the host back on another page, by its key: the same reign, so what it kept still counts", reg.shown("KEPT").reign == reign, True)
+    on.discard("H2")
+    clock.step(HOST_GRACE_S + 1)
+    reg.assume_host("KEPT", "V")
+    check("another host: another reign, so the old host's page drops what it kept", reg.shown("KEPT").reign == reign, False)
+    for n in range(20):
+        reg.commands("KEPT", "V", f"page{n}", kept((1, "limit", str(n + 1), 0.0)))
+    check("the pages remembered are few, the latest among them", (len(reg.shown("KEPT").applied), "page19" in reg.shown("KEPT").applied), (8, True))
+    second = reg.shown("KEPT").reign
+    reg.leave("KEPT", "V")
+    check("Leave Session ends the reign", reg.shown("KEPT").reign == second, False)
+
+
 def main() -> int:
+    kept_command_checks()
     timer_checks()
     id_checks()
     session_checks()

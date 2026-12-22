@@ -5,6 +5,10 @@
 [server]
 # No browser opened by the server itself, and no e-mail prompt on first run.
 headless = true
+# A page whose connection drops is remembered for an hour (Streamlit's own is 2
+# minutes), so that it comes back to the screen it had, with nothing to be seen
+# of it (Terry, 2026-12-22: a venue's WiFi).
+disconnectedSessionTTL = 3600
 
 [browser]
 # Do not send usage statistics to Streamlit.
