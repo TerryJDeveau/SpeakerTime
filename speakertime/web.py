@@ -56,8 +56,9 @@ all is as before. It is sent through the check-in's element (``_SYNC_JS``),
 whose trigger reruns the fragment alone: the clock's would make a whole run,
 which can lay the clock out again under the finger. A browser lets a page
 sound only once it has been clicked or a key pressed on it since it loaded,
-so a viewer's page that reconnected by itself (a reload) says so under its
-clock until it is clicked; the host's press of the button is itself a click.
+so a viewer's page that reconnected by itself (a reload) says so on the line
+over its clock until it is clicked; the host's press of the button is itself
+a click.
 A host's pop-out or pop-up has the Buzzer too, on a line with its switch and
 Start, Stop and Reset (Terry, 2026-11-03, v1.15), so that a host can run the
 session without leaving a maximized window on a single monitor (``_PIP_HTML``,
@@ -102,7 +103,7 @@ are the user's.
 
 What the browser keeps
 ----------------------
-Three cookies and three notes per tab:
+Three cookies and four notes per tab:
 - ``speakertime_recent``: the sessions this browser was in, most recent first;
 - ``speakertime_hosts``: the host's token of each session hosted from it (the
   last ``_HOSTS_KEPT``); Leave Session forgets the session's (Terry,
@@ -116,7 +117,9 @@ Three cookies and three notes per tab:
   reloaded, from another tab of the same browser, which holds the same
   cookies (Terry, 2026-11-01: a host and a viewer in two tabs of one browser);
 - the name of the tab's pop-up while one is open (``speakertime_popup``),
-  so that the tab, reloaded, finds it again.
+  so that the tab, reloaded, finds it again;
+- the host's commands not yet confirmed by the server (``speakertime_kept``,
+  ``hub.store``), so that they outlast the page (Terry, 2026-12-22).
 A tab reloaded goes back to its own session (as host if it holds the token
 and no other page hosts it: Terry, 2026-10-30). A new window goes back by
 itself only when that leaves no doubt: the one session it would host, or
@@ -181,6 +184,8 @@ LEGACY_LAST_COOKIE = "speakertime_last"
 """Until 2026-11-01 the one session remembered; read once as the recent list, then removed."""
 TAB_KEY = "speakertime_tab"
 """The tab's own session, in its sessionStorage."""
+KEPT_KEY = "speakertime_kept"
+"""The host's commands not yet confirmed, in the tab's sessionStorage: they outlast the page, which Community Cloud can take away (hub.store)."""
 TAB_ID_KEY = "speakertime_tabid"
 """The tab's own random id, in its sessionStorage."""
 POPUP_KEY = "speakertime_popup"
@@ -358,7 +363,7 @@ _BUZZER_LABEL = "Buzz"
 """The Buzzer's label, on the panel and the host's line in a pop-out or pop-up (Terry, 2026-11-04)."""
 _BUZZ_TEXT = "BUZZ"
 """Time Remaining's figures while the host holds the Buzzer, in the out-of-time red, steady."""
-_BUZZ_NOTE = "Click anywhere on this page once so that it can sound the buzzer."
+_BUZZ_NOTE = "Click or tap anywhere on this page once so that it can sound the buzzer."
 """Under a viewer's clock while its page may not sound yet (no click or key on it since it loaded)."""
 _SILENT_SWITCH = "silent"
 """The word in a page's address that stops its buzzer sounding: ``?silent`` (Terry, 2026-11-03: "-silent or something like that", so ``?-silent`` too)."""
@@ -401,6 +406,16 @@ _BUZZ_CHECK_MS = 1500
 A send from the check-in's element can be lost when the element is rebuilt
 (each check-in rebuilds it), as the pop-out's kick may be.
 """
+
+_DEAF_AFTER_MS = 2000
+"""A viewer's page that may sound, and whose sound does not run all the same, says after this long that it must be clicked."""
+
+_OUTER_LATE_MS = 2500
+"""A check-in this late (one comes each second) has the page above this one wait until the network answers (_CLOCK_JS, holdOuter)."""
+_OUTER_RETRY_MS = 1000
+"""Meanwhile the server is tried this often."""
+_OUTER_ANSWER_MS = 4000
+"""How long each try waits for an answer."""
 
 _BUZZ_SOUND = {"hz": [110, 113], "lowpass": 1500, "gain": 0.25, "attack": 0.02, "release": 0.06}
 """The buzzer: two square waves 3 Hz apart, beating, through a low-pass filter (Hz), at a quarter of full volume,
@@ -654,6 +669,8 @@ const KEPT_RESEND_MS = {_KEPT_RESEND_MS};
 const KEPT_RESEND_MOST_MS = {_KEPT_RESEND_MOST_MS};
 const BOX_WAIT_MS = {_BOX_WAIT_MS};
 const CUT_AFTER_MS = {_CUT_AFTER_MS};
+const KEPT_KEY = {json.dumps(KEPT_KEY)};
+const DEAF_AFTER_MS = {_DEAF_AFTER_MS};
 const HOST_BUTTONS = {json.dumps({"start": f".st-key-{_START_BUTTON} button", "stop": f".st-key-{_STOP_BUTTON} button", "reset": f".st-key-{_RESET_BUTTON} button"})};
 const LEAVE_BUTTON = {json.dumps(f".st-key-{_LEAVE_BUTTON} button")};
 
@@ -677,6 +694,8 @@ const minutes = (tenths) => {{
   const rest = Math.abs(tenths);
   return sign + Math.floor(rest / 10) + "." + (rest % 10);
 }};
+
+const newQueue = () => Math.random().toString(36).slice(2, 12) + Date.now().toString(36);
 
 // The page's one note of the timer, kept on the window so that every element
 // that is rebuilt (each of the page's runs) finds the one before's. Callers
@@ -717,10 +736,14 @@ const hub = () => (window.speakerTime ??= {{
   buzzSend: null,   // sends it (the latest sync element's trigger)
   audio: null,      // the page's AudioContext, once it may sound (wake)
   tone: null,       // the buzzer while it sounds: {{ gain, oscillators }}
+  wokenAt: -Infinity,  // when the sound was last asked to run (performance.now())
+  outerLate: null,  // tells the outer page of Community Cloud to wait, once a check-in is late (_CLOCK_JS, holdOuter)
+  deafSince: null,  // since when it has not run on a page that may sound
   dayNight: null,   // a viewer's Day/Night for the session: {{ sid, choice, shown, seen }} (dayNightOf)
-  queue: Math.random().toString(36).slice(2, 12) + Date.now().toString(36),  // the name of this page's own queue of commands
+  queue: newQueue(),  // the name of this page's own queue of commands
   count: 0,         // the host's commands given on this page so far: each one's number
   kept: [],         // those the server has not confirmed: {{ n, sid, reign, action, value, seconds, at, when, box, sent }} (command)
+  recalled: false,  // they, and the queue, are from this tab's page before this one (recall)
   overlaid: false,  // base holds kept commands' effect, not only the server's word
   keptSentAt: -Infinity,  // when they were last sent (performance.now())
   keptSends: 0,     // how many times since the last one was given, or the server was heard again
@@ -745,6 +768,36 @@ const hub = () => (window.speakerTime ??= {{
     this.offsets = this.offsets.map((offset) => offset + slept / 1000);
   }},
 
+  // The kept commands, and a Leave Session waiting, in the tab's own storage
+  // too, each with the time of day it was given: Community Cloud's outer page
+  // takes this whole page away when a request of its own fails, and lays it
+  // out afresh when one succeeds (2026-12-22: a Stop was lost so), and a user
+  // may reload it. Taken up again by the next page's first reading (recall).
+  store() {{
+    try {{
+      if (this.kept.length === 0 && !this.leaving) sessionStorage.removeItem(KEPT_KEY);
+      else {{
+        const skew = Date.now() - performance.now();
+        sessionStorage.setItem(KEPT_KEY, JSON.stringify({{ queue: this.queue, leaving: this.leaving ? this.base?.sid ?? null : null,
+                                                          kept: this.kept.map(({{ at, ...c }}) => ({{ ...c, pressed: at + skew }})) }}));
+      }}
+    }} catch (error) {{}}  // no storage: they last as long as the page
+  }},
+
+  recall(reading) {{
+    try {{
+      const was = JSON.parse(sessionStorage.getItem(KEPT_KEY) ?? "null");
+      if (was === null) return;
+      this.leaving = was.leaving === reading.sid;
+      if (was.kept.length === 0) return;
+      const skew = Date.now() - performance.now();
+      this.kept = was.kept.map(({{ pressed, ...c }}) => ({{ ...c, at: pressed - skew }}));
+      this.queue = was.queue;  // the server knows by it which of them are done
+      this.count = Math.max(...this.kept.map((c) => c.n));
+      this.recalled = true;
+    }} catch (error) {{}}  // none, or not to be read
+  }},
+
   // What a reading says besides the timer: the server's clock, and which of
   // the kept commands are done. One given to another session, or before the
   // host's role went to someone else, is dropped.
@@ -752,10 +805,17 @@ const hub = () => (window.speakerTime ??= {{
     if (this.base === null || this.base.sid !== reading.sid || this.base.reign !== reading.reign) this.offsets = [];
     this.offsets.push(reading.now - at / 1000);
     if (this.offsets.length > 30) this.offsets.shift();
-    const done = reading.applied?.[this.queue] ?? 0;
+    const done = reading.applied?.[this.queue] ?? 0, before = this.kept.length;
     this.kept = this.kept.filter((c) => c.n > done && c.sid === reading.sid && c.reign === reading.reign
       && !(c.box && !c.sent && (reading[c.action] ?? null) === c.seconds));
     if (this.kept.length === 0) this.keptSends = 0;
+    if (this.kept.length === 0 && this.recalled) {{
+      // A queue of this page's own from here on: a tab duplicated by the browser has the same storage, and so the same queue.
+      this.recalled = false;
+      this.queue = newQueue();
+      this.count = 0;
+    }}
+    if (this.kept.length !== before) this.store();
     if (at - this.lastSync > 3000) {{
       this.keptSentAt = -Infinity;
       this.keptSends = 0;
@@ -810,6 +870,7 @@ const hub = () => (window.speakerTime ??= {{
     this.overlaid = true;
     this.keptSends = 0;
     if (!box) this.sendKept(at);
+    this.store();
   }},
 
   // All the kept commands to the server, through the clock element's trigger: a whole run, since the page's boxes and
@@ -867,6 +928,7 @@ const hub = () => (window.speakerTime ??= {{
     this.wakeUp();
     this.skew = Date.now() - performance.now();
     const at = performance.now();
+    if (this.base === null) this.recall(reading);
     this.heard(reading, at);
     const b = this.base;
     const keeping = this.host === true && this.kept.length > 0;
@@ -1054,21 +1116,43 @@ const hub = () => (window.speakerTime ??= {{
   }},
 
   // Whether this page may sound: clicked, or a key pressed on it, since it
-  // loaded (the browsers' rule for sound); where the browser cannot say,
-  // whether its sound is running.
+  // loaded (the browsers' rule for sound), or on the page above it, which on
+  // Community Cloud outlasts this one and is counted as clicked with it
+  // (measured in Chrome: a frame laid out afresh sounds on the click its
+  // predecessor had); where the browser cannot say, whether its sound is running.
   mayPlay() {{
     const activation = navigator.userActivation;
-    return activation ? activation.hasBeenActive : this.audio !== null && this.audio.state === "running";
+    if (!activation) return this.audio !== null && this.audio.state === "running";
+    if (activation.hasBeenActive) return true;
+    try {{
+      return window.parent.navigator.userActivation.hasBeenActive;
+    }} catch (error) {{
+      return false;  // another site's page: it does not say
+    }}
+  }},
+
+  // Whether a viewer's page cannot sound the host's Buzzer, and is to say so (_BUZZ_NOTE).
+  deaf() {{
+    if (this.host !== false || this.silent || (this.audio !== null && this.audio.state === "running")) {{
+      this.deafSince = null;
+      return false;
+    }}
+    if (!this.mayPlay()) return true;
+    const now = performance.now();
+    this.deafSince ??= now;
+    return now - this.deafSince > DEAF_AFTER_MS;
   }},
 
   // The page's sound: made, or woken, on a click or a key (_CLOCK_JS, listen),
-  // or once the page may sound. None on a silent page, or before the clock has
-  // said which page this is.
+  // or once the page may sound; and again if the browser has stopped it (a
+  // phone's call, or its sleep). None on a silent page, or before the clock
+  // has said which page this is.
   wake() {{
     if (this.host === null || this.silent) return;
+    this.wokenAt = performance.now();
     try {{
-      this.audio ??= new AudioContext();
-      if (this.audio.state === "suspended") this.audio.resume().catch(() => {{}});
+      if (this.audio === null || this.audio.state === "closed") this.audio = new AudioContext();
+      if (this.audio.state !== "running") this.audio.resume().catch(() => {{}});
     }} catch (error) {{}}  // no sound in this browser
   }},
 
@@ -1081,7 +1165,8 @@ const hub = () => (window.speakerTime ??= {{
     if (this.host === null || this.silent) on = false;
     else {{
       if (this.host) on = this.buzzHeld;
-      if (this.audio === null && this.mayPlay()) this.wake();
+      const runs = this.audio !== null && this.audio.state === "running";
+      if (!runs && this.mayPlay() && performance.now() - this.wokenAt > 1000) this.wake();
     }}
     const ctx = this.audio;
     if (on && this.tone === null && ctx !== null && ctx.state === "running") {{
@@ -1243,7 +1328,6 @@ _CLOCK_HTML = (
     + f'<button class="buzzer" type="button" hidden>{_BUZZER_LABEL}</button></div>'
     + '<div class="why" hidden></div>'
     + '<div class="note" hidden></div>'
-    + f'<div class="buzz-note" hidden>{_BUZZ_NOTE}</div>'
     + "</div></div>"
 )
 
@@ -1308,7 +1392,7 @@ _CLOCK_CSS = f"""
 .buzzer {{ color: var(--over); background: var(--panel); border-color: var(--over);
   touch-action: none; user-select: none; -webkit-user-select: none; }}
 .buzzer.on {{ background: var(--over); color: var(--panel); }}
-.note, .why, .buzz-note {{ font-size: 13px; text-align: center; margin-top: 6px; contain: inline-size; }}
+.note, .why {{ font-size: 13px; text-align: center; margin-top: 6px; contain: inline-size; }}
 """
 
 _POP_OPEN = "Pop out (stays on top)"
@@ -1379,6 +1463,9 @@ const POPUP_FEATURES = {json.dumps(_POPUP_FEATURES)};
 const PIP_SIZE = {{ width: 340, height: 280 }};
 const BUZZ_RESEND_MS = {_BUZZ_RESEND_MS};
 const BUZZ_CHECK_MS = {_BUZZ_CHECK_MS};
+const OUTER_LATE_MS = {_OUTER_LATE_MS};
+const OUTER_RETRY_MS = {_OUTER_RETRY_MS};
+const OUTER_ANSWER_MS = {_OUTER_ANSWER_MS};
 const SESSION_SWITCH = {json.dumps(_SESSION_SWITCH)};
 const COPY_BUTTON = {json.dumps(f".st-key-{_COPY_BUTTON} button")};
 const COPY_LABEL = {json.dumps(_COPY_LABEL)};
@@ -1523,10 +1610,13 @@ const fit = (h, root) => {{
 // DRAW_MS by the page's one timer, with the pop button's label and note.
 const drawPanel = (h) => {{
   h.drawCut();
+  h.outerLate?.(performance.now());
   h.keepSending();
-  if (h.leaving && !h.away && h.kept.length === 0) {{
+  const leave = h.leaving && !h.away && h.kept.length === 0 ? document.querySelector(LEAVE_BUTTON) : null;
+  if (leave !== null) {{
     h.leaving = false;
-    document.querySelector(LEAVE_BUTTON)?.click();
+    h.store();
+    leave.click();
   }}
   const root = h.clock;
   if (root === null || !root.isConnected) return;
@@ -1545,9 +1635,7 @@ const drawPanel = (h) => {{
   why.hidden = text === "";
   keepBuzz(h);
   root.querySelector(".buzzer").classList.toggle("on", h.buzzHeld);
-  const deaf = root.querySelector(".buzz-note");
-  const hidden = h.host !== false || h.silent || h.mayPlay();
-  if (deaf.hidden !== hidden) deaf.hidden = hidden;
+  document.documentElement.classList.toggle("speakertime-deaf", h.deaf());
 }};
 
 // Whole seconds as the server will read a box's text, minutes to a tenth, half up (timer.limit_minutes, limit_seconds):
@@ -1584,6 +1672,7 @@ const standFast = (h) => {{
     if (target.closest(LEAVE_BUTTON)) {{
       event.stopPropagation();
       h.leaving = true;
+      h.store();
       return;
     }}
     const step = target.closest('[data-testid="stNumberInputStepUp"], [data-testid="stNumberInputStepDown"]');
@@ -1705,8 +1794,69 @@ const listen = (h, win) => {{
   win.addEventListener("pointermove", (event) => {{ if (h.buzzBy === "pointer" && (event.buttons & 1) === 0) letGo(); }});
   win.addEventListener("keyup", (event) => {{ if (h.buzzBy === "key" && isKey(event)) letGo(); }});
   win.document.addEventListener("visibilitychange", () => {{ if (win.document.hidden) letGo(); }});
-  win.addEventListener("pointerdown", () => h.wake(), true);
-  win.addEventListener("keydown", () => h.wake(), true);
+  // A finger counts as a click only when it is lifted (the browsers' rule), a mouse's button as it goes down.
+  for (const type of ["pointerdown", "pointerup", "touchend", "click", "keydown"]) win.addEventListener(type, () => h.wake(), true);
+}};
+
+// Community Cloud shows this page in a frame of its own outer page, on the
+// same site. When the browser says that it is online again, or the tab is come
+// back to, the outer page asks its server about the app, and if that fails it
+// takes the frame away and shows "Huh. This isn't supposed to happen" until a
+// later try succeeds. A phone says that it is online before its network works,
+// so a few seconds without WiFi blanked the page (Terry, 2026-12-22).
+// It asks nothing while its tab is hidden, and goes by its document's
+// visibilityState for that. (Its events can't be held back: a window's own
+// listeners are called in the order they were added, capturing or not.) So
+// from the browser's "offline", the tab come back to, or a check-in
+// OUTER_LATE_MS late, it reads "hidden", until a request from here has had an
+// answer, any answer; then it is told "online", and asks. h.outerLate is
+// called at every draw.
+const holdOuter = (h) => {{
+  let outer = null;
+  try {{
+    if (window.parent !== window && window.parent.document) outer = window.parent;
+  }} catch (error) {{}}  // another site's page: not to be reached, nor this trouble's
+  if (outer === null) return;
+  let hiding = false, answeredAfter = null;  // the last check-in there was when a request was last answered
+  const show = () => {{
+    if (!hiding) return;
+    hiding = false;
+    delete outer.document.visibilityState;
+    outer.dispatchEvent(new outer.Event("online"));
+  }};
+  const answered = async () => {{
+    const giveUp = new AbortController();
+    const timer = setTimeout(() => giveUp.abort(), OUTER_ANSWER_MS);
+    try {{
+      await fetch("_stcore/health", {{ cache: "no-store", signal: giveUp.signal }});
+      return true;
+    }} catch (error) {{
+      return false;
+    }} finally {{
+      clearTimeout(timer);
+    }}
+  }};
+  const hide = async () => {{
+    if (hiding) return;
+    hiding = true;
+    Object.defineProperty(outer.document, "visibilityState", {{ get: () => "hidden", configurable: true }});
+    while (hiding && !(await answered())) await new Promise((done) => setTimeout(done, OUTER_RETRY_MS));
+    answeredAfter = h.lastSync;
+    show();
+  }};
+  const shown = (event) => {{
+    if (event.target === outer.document && !outer.document.hidden) hide();
+  }};
+  outer.addEventListener("offline", hide);
+  outer.addEventListener("visibilitychange", shown, true);  // the document's: before its own listeners
+  h.outerLate = (now) => {{
+    if (h.lastSync !== answeredAfter && now - Math.max(h.lastSync, h.awakeAt) > OUTER_LATE_MS) hide();
+  }};
+  window.addEventListener("pagehide", () => {{  // this page goes: the outer page is as it was
+    outer.removeEventListener("offline", hide);
+    outer.removeEventListener("visibilitychange", shown, true);
+    show();
+  }});
 }};
 
 // A Buzzer's button, in the page or a pop-out: held while it is down, or Space
@@ -1818,14 +1968,14 @@ export default function (component) {{
   const {{ data, parentElement, setTriggerValue }} = component;
   if (reloading()) return;
   const h = hub();
+  h.host = data.host;  // before the reading: commands recalled from the page before this one show with it
+  h.silent = data.silent === true;
   h.update(data);
   h.pageMode = data.mode;
   h.preview = {{}};  // the sizes laid out with this run are the server's
   h.send = setTriggerValue;
   const root = parentElement.querySelector(".clock");
   h.clock = root;
-  h.host = data.host;
-  h.silent = data.silent === true;
   if (h.entered !== data.entered) {{
     h.entered = data.entered;
     h.fitting = fitStart(performance.now());
@@ -1844,6 +1994,7 @@ export default function (component) {{
     h.keepBuzz = () => keepBuzz(h);
     listen(h, window);
     standFast(h);
+    holdOuter(h);
     // On the document, once: Streamlit lays the button out afresh on its runs. Before Streamlit's own handler, whose run may rebuild it.
     document.addEventListener("click", (event) => {{
       const button = event.target.closest?.(COPY_BUTTON);
@@ -2139,6 +2290,10 @@ html.speakertime-cut .speakertime-count {{ display: none; }}
 html.speakertime-cut [data-testid="stCaptionContainer"]:has(.speakertime-not-connected) {{ opacity: 1; }}
 /* The boxes' labels, which Streamlit greys with the boxes once it has lost the connection: the boxes go on working (standFast). */
 .st-key-{_LIMIT_BOX} [data-testid="stWidgetLabel"], .st-key-{_WARN_BOX} [data-testid="stWidgetLabel"] {{ color: inherit !important; }}
+/* The viewers' line on a page that cannot sound yet (hub.deaf): here, not in the panel, whose scale left it 7 px high on a laptop. */
+.speakertime-click-first {{ display: none; }}
+html.speakertime-deaf [data-testid="stCaptionContainer"]:has(.speakertime-click-first) {{ opacity: 1; }}
+html.speakertime-deaf .speakertime-click-first {{ display: inline; font-weight: 700; }}
 html.speakertime-cut .speakertime-not-connected {{ display: inline; color: #ff0000 !important; font-weight: 700; }}
 /* Leave Session black on orange (Terry, 2026-11-04), whatever the pointer is doing; Streamlit's own rules for a
    hover or the focus would turn its text red, so these must win over them. */
@@ -2826,7 +2981,8 @@ def _live(sid: str, role: str) -> None:
             unsafe_allow_html=True,
         )
     elif shown.hosted:
-        st.caption(_connected_text(shown.viewers - 1))
+        # The note shows only on a page that cannot sound the Buzzer yet, which the browser alone knows (hub.deaf).
+        st.caption(f'{_connected_text(shown.viewers - 1)} <span class="speakertime-click-first">{_BUZZ_NOTE}</span>', unsafe_allow_html=True)
     else:
         declined = sid in state.get(_DECLINED, set())
         st.warning(
