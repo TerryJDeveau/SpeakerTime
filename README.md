@@ -96,9 +96,10 @@ seconds after the host's page last said it was held, so a page that loses its
 connection with the button down cannot leave it sounding. A browser lets a
 page make a sound only once someone has clicked it, or pressed a key on it,
 since it loaded. A viewer who pressed Connect to Session has done that; a
-viewer's page that reconnected by itself after a reload has not, and says
-so under its clock: "Click anywhere on this page once so that it can sound
-the buzzer."
+viewer's page that reconnected by itself after a reload has not, nor has one
+opened from a link, and it says so in bold over its clock: "Click or tap
+anywhere on this page once so that it can sound the buzzer." (v1.24; until then
+the line was in the panel, too small to read on a laptop).
 
 To keep one page quiet, host or viewer, add `?silent` to its address:
 `https://speakertime.streamlit.app/?silent` (`?-silent` works too, and
@@ -153,8 +154,9 @@ connected."). A viewer's says "The host is connected.", or, with others there
   sent until the server confirms it. It counts from the moment it was pressed,
   however late it arrives, so every clock ends where it would have been with a
   good connection. Until then the viewers' clocks run on without it. If someone
-  else has taken the host's role meanwhile, what was kept is dropped, and so it
-  is if the page is reloaded. The sizes, the colours and the Buzzer are not kept.
+  else has taken the host's role meanwhile, what was kept is dropped. It
+  outlasts a reload of the page (v1.24), but not its tab. The sizes, the colours
+  and the Buzzer are not kept.
 - After about 10 seconds the host's page alone says so, in bold red, where it
   counts the viewers: "Not connected. Your changes will be sent when the
   connection returns." A phone may do better on mobile data than on the WiFi.
@@ -163,6 +165,11 @@ connected."). A viewer's says "The host is connected.", or, with others there
   and error box are hidden, and nothing is greyed.
 - The server remembers a page that has dropped for an hour, and it comes back as
   it was; after longer it goes back to its session by itself.
+- Streamlit Community Cloud shows the app in a frame of a page of its own, which
+  takes the app away ("Huh. This isn't supposed to happen") when it asks its
+  server about the app and gets no answer, as on a phone that says it is online
+  before its network works. The app has it wait until the network answers
+  (v1.24).
 
 **If the host's window closes** or loses its connection, the session keeps
 running as if nothing happened. After about 10 seconds every viewer is offered
@@ -294,8 +301,8 @@ python tools/verify_connection.py --chrome
 ```
 
 Pages whose connection is cut, as WiFi switched off does it and as an overloaded
-network does: what the host presses meanwhile, and what anyone sees (about a
-minute).
+network does: what the host presses meanwhile, and what anyone sees; and the app
+in a frame of an outer page, as on Community Cloud (about two minutes).
 
 ## Layout
 
