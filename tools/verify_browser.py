@@ -27,6 +27,7 @@ import io
 import json
 import math
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -202,6 +203,18 @@ def settled(read, expected: object, seconds: float = 3.0) -> object:
         if value == expected or time.monotonic() > end:
             return value
         time.sleep(0.1)
+
+
+def arrived(page: Page) -> None:
+    """Wait until a page just opened or reloaded has settled on its screen: the start screen's, a session's or the waiting one's last button is there.
+
+    Until then it reads "Starting ...", with no buttons, while the browser's
+    notes are read: up to 7 s with every processor taken by other work
+    (measured 2026-12-22). A fixed wait of 1.5 or 2 s then read a page still
+    loading as the start screen, and failed three checks of an app that was right.
+    """
+    page.locator('[data-testid="stMain"] button').filter(has_text=re.compile("^(Connect to Session|Leave Session|Cancel)$")).first.wait_for(timeout=30000)
+    page.wait_for_timeout(300)
 
 
 def main_text(page: Page) -> str:
@@ -792,8 +805,7 @@ def windows_of_one_browser(browser, errors: list[str]) -> None:
         page = profile.new_page()
         page.on("pageerror", lambda error: errors.append(f"window: {error}"))
         page.goto(profile_url)
-        page.locator('[data-testid="stApp"]').wait_for()
-        page.wait_for_timeout(2000)
+        arrived(page)
         return page
 
     def where(page: Page) -> str:
@@ -815,7 +827,7 @@ def windows_of_one_browser(browser, errors: list[str]) -> None:
     w3.close()
     for page, sid in ((w1, "ALPHA"), (w2, "BRAVO")):
         page.reload()
-        page.get_by_text("You are the host.").wait_for(timeout=8000)
+        arrived(page)
         ok(f"reloaded, the window hosting {sid} hosts {sid} again", where(page) == f"Session ID: {sid} You are the host.", where(page))
     w1.close()
     w4 = window()
@@ -827,7 +839,7 @@ def windows_of_one_browser(browser, errors: list[str]) -> None:
     ok("both closed, a new window: a Rejoin button for each", where(w5) == "start screen" and labels == ["Rejoin ALPHA as host", "Rejoin BRAVO as host"],
        [where(w5), labels])
     button(w5, "Rejoin BRAVO as host").click()
-    w5.get_by_text("You are the host.").wait_for(timeout=5000)
+    w5.get_by_text("You are the host.").wait_for(timeout=30000)
     ok("Rejoin: the host of BRAVO", where(w5) == "Session ID: BRAVO You are the host.", where(w5))
     profile.close()
 
@@ -841,10 +853,10 @@ def windows_of_one_browser(browser, errors: list[str]) -> None:
     viewer = window()
     id_box(viewer).fill("DELTA")
     button(viewer, "Connect to Session").click()
-    viewer.get_by_text("You are viewing it.").wait_for(timeout=5000)
+    viewer.get_by_text("You are viewing it.").wait_for(timeout=30000)
     for round_ in (1, 2):
         host.reload()
-        host.get_by_text("You are the host.").wait_for(timeout=8000)
+        arrived(host)
         host.wait_for_timeout(2500)
         ok(f"two tabs, the host's reloaded ({round_}): host and viewer as they were",
            (where(host), where(viewer)) == ("Session ID: DELTA You are the host.", "Session ID: DELTA You are viewing it."),
@@ -2152,8 +2164,7 @@ def button_labels_and_lines(browser, errors: list[str], shot) -> None:
     start = contexts[0].new_page()
     start.on("pageerror", lambda error: errors.append(f"labels: {error}"))
     start.goto(profile_url)
-    start.locator('[data-testid="stApp"]').wait_for()
-    start.wait_for_timeout(1500)
+    arrived(start)
     seen = start.evaluate(_BUTTONS_SEEN)
     ok("the start screen: every button bold, its line 2 px", all_bold(seen) and all(b["border"] == 2 for b in seen) and len(seen) == 2, seen)
     shot(start, "19-buttons-start.png")
