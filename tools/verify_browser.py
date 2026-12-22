@@ -342,8 +342,13 @@ def first_pages(browser, errors: list[str], shot) -> None:
     restored = settled(lambda: limit_box(a).input_value(), "2.3")
     ok("its Time Limit box as it was", restored == "2.3", restored)
     a.wait_for_timeout(1500)
-    texts = [clock(a), clock(b), clock(c)]
-    ok("all agree after the reload", texts[0] == texts[1] == texts[2], texts)
+    # Read one after another, the second may tick over between two of them (the clocks stand some 0.05 s apart): then once more.
+    texts: list = []
+
+    def agree() -> bool:
+        texts[:] = [clock(a), clock(b), clock(c)]
+        return texts[0] == texts[1] == texts[2]
+    ok("all agree after the reload", settled(agree, True) is True, texts)
     ok("no viewer was offered the host's role", "Assume Host Role" not in main_text(b))
 
     # 6. A viewer reloads: a viewer again by itself.
