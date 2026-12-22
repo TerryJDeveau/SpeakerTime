@@ -964,16 +964,16 @@ def popups_of_one_browser(browser, errors: list[str], shot) -> None:
     profile.close()
 
 
-# The Buzzer as a page shows it: Remaining's text, colour and classes, whether the button is shown, the note under
+# The Buzzer as a page shows it: Remaining's text, colour and classes, whether the button is shown, the note over
 # a viewer's clock (null while hidden), and the page's sound. An expression, for Playwright and for quiet() alike.
 _BUZZ_SEEN = f"""(() => {{
   const r = {_CLOCK_ROOT};
-  const v = r.querySelector('[data-v="remaining"]'), note = r.querySelector('.buzz-note'), h = window.speakerTime;
+  const v = r.querySelector('[data-v="remaining"]'), note = document.querySelector('.speakertime-click-first'), h = window.speakerTime;
   return {{ remaining: v.textContent, colour: getComputedStyle(v).color, blink: v.classList.contains('blink'),
            over: v.classList.contains('over'), button: !r.querySelector('.buzzer').hidden,
-           note: note.hidden ? null : note.textContent, audio: h.audio ? h.audio.state : null, sounding: h.tone !== null }};
+           note: note === null || getComputedStyle(note).display === 'none' ? null : note.textContent, audio: h.audio ? h.audio.state : null, sounding: h.tone !== null }};
 }})()"""
-_BUZZ_NOTE = "Click anywhere on this page once so that it can sound the buzzer."
+_BUZZ_NOTE = "Click or tap anywhere on this page once so that it can sound the buzzer."
 # The host's page sends nothing more of its Buzzer: each check-in sets the sender again, so it is pinned to none.
 _MUTE = "Object.defineProperty(window.speakerTime, 'buzzSend', { get: () => null, set: () => {}, configurable: true })"
 
