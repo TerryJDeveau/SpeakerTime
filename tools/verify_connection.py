@@ -195,13 +195,14 @@ class Case:
     def __init__(self, playwright, launch: dict, server_port: int) -> None:
         self.port = server_port
         self.browser = playwright.chromium.launch(**launch)
+        self.phone = {name: value for name, value in playwright.devices["Pixel 7"].items() if name != "default_browser_type"}
         self.relays: list[Relay] = []
         self.errors: list[str] = []
 
-    def page(self, sid: str, create: bool) -> tuple[Page, Relay]:
+    def page(self, sid: str, create: bool, **options) -> tuple[Page, Relay]:
         relay = Relay(self.port)
         self.relays.append(relay)
-        page = self.browser.new_context(viewport={"width": 800, "height": 1300}).new_page()
+        page = self.browser.new_context(**({"viewport": {"width": 800, "height": 1300}} | options)).new_page()
         page.on("pageerror", lambda error: self.errors.append(str(error)))
         page.goto(relay.url)
         id_box(page).wait_for(timeout=30000)
@@ -607,7 +608,50 @@ def sound(case: Case) -> None:
     ok("sound: let go: silent on both", until(lambda: (ask(sounding), ask_linked(sounding)), lambda v: v == (False, False), 5))
 
 
-CASES = {"short": short, "stall": stall, "forgotten": forgotten, "speaker": speaker, "viewers": viewers, "asleep": asleep, "taken": taken,
+# What a page is told when its browser goes behind another app, or comes back; no script can do the thing itself.
+HIDE = """(hidden) => {
+  Object.defineProperty(document, 'hidden', { get: () => hidden, configurable: true });
+  Object.defineProperty(document, 'visibilityState', { get: () => hidden ? 'hidden' : 'visible', configurable: true });
+  document.dispatchEvent(new Event('visibilitychange'));
+}"""
+
+
+def elsewhere(case: Case) -> None:
+    """The host's phone in another app, its connection closed as Android does (Terry, 2026-12-22): the role is not offered after 10 s, as it still is in every other loss."""
+    phone, relay = case.page("PHONE", True, **case.phone)
+    watcher, _ = case.page("PHONE", False)
+    laptop, other_relay = case.page("LAPTOP", True)
+    other, _ = case.page("LAPTOP", False)
+    press(phone, "Start")
+    phone.wait_for_timeout(1500)
+    for page in (phone, laptop):
+        page.evaluate(HIDE, True)
+    phone.wait_for_timeout(150)  # little more than the network takes: the pause comes at once
+    relay.cut("off")
+    other_relay.cut("off")
+    cut_at, seen, offered = time.monotonic(), set(), None
+    while time.monotonic() - cut_at < LINE_AFTER_S + 6:
+        seen.add(line(watcher))
+        if offered is None and line(other).startswith("This session has no host connected."):
+            offered = time.monotonic() - cut_at
+        watcher.wait_for_timeout(200)
+    ok("elsewhere: the phone in another app for 16 s: its viewer reads nothing of it", seen == {"The host is connected."}, sorted(seen))
+    ok("elsewhere: and the clock runs on there", running(watcher))
+    ok("elsewhere: a laptop's page hidden, then lost: offered after 10 s, as before", offered is not None and 8 <= offered <= 13, offered)
+    phone.evaluate(HIDE, False)
+    relay.restore()
+    ok("elsewhere: the phone come back to: the host still, nothing asked of anyone",
+       until(lambda: phone.evaluate("() => { const h = window.speakerTime; return h.host && !h.base.away && performance.now() - h.lastSync < 1500; }"), bool, RETURN_S)
+       and line(watcher) == "The host is connected.", line(watcher))
+    press(phone, "Stop")
+    ok("elsewhere: its Stop works", until(lambda: watcher.evaluate("() => window.speakerTime.base.running"), lambda v: v is False, 5))
+    relay.cut("off")
+    lost_at = time.monotonic()
+    ok("elsewhere: the phone's page showing, its connection lost: offered after 10 s, as before",
+       until(lambda: line(watcher), lambda v: v.startswith("This session has no host connected."), 14) and time.monotonic() - lost_at >= 8, round(time.monotonic() - lost_at, 1))
+
+
+CASES = {"short": short, "stall": stall, "forgotten": forgotten, "speaker": speaker, "viewers": viewers, "asleep": asleep, "taken": taken, "elsewhere": elsewhere,
          "outer": outer, "removed": removed, "sound": sound}
 FRAMED = ("outer", "removed", "sound")
 
