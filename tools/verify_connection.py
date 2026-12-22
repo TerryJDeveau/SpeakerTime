@@ -9,6 +9,11 @@ in either of two ways: "off", every connection closed and new ones refused, as
 when WiFi is switched off; "stall", nothing closed and nothing carried, as on
 an overloaded network, where a page does not know that it is cut off.
 
+In the cases of FRAMED the page stands in a frame of an outer page, as on
+Streamlit Community Cloud (OUTER_HTML): without one, no check saw the outer
+page take the whole app away after a few seconds without WiFi (Terry,
+2026-12-22).
+
     python tools/verify_connection.py --chrome [--only short,stall]
 
 Every case has a process, a server and a browser of its own, and they run side
@@ -29,9 +34,9 @@ import threading
 import time
 from pathlib import Path
 
-from playwright.sync_api import Error, Page, sync_playwright
+from playwright.sync_api import Error, Frame, Page, sync_playwright
 
-from verify_browser import FAILURES, ROOT, button, clock, free_port, id_box, limit_box, mode_of, ok
+from verify_browser import FAILURES, ROOT, button, clock, free_port, id_box, limit_box, mode_of, ok, quiet
 
 FORGOTTEN_S = 5
 """How long the checks' server remembers a page that has dropped (Streamlit's own is 120 s): a longer cut loses the page's state there."""
@@ -43,13 +48,40 @@ RETURN_S = 30
 """The longest a page may take to come back: Streamlit's own wait before it tries again, up to 4 s, and the page laid out afresh, on a busy machine."""
 
 NOT_CONNECTED = "Not connected. Your changes will be sent when the connection returns."
+CLICK_FIRST = "Click or tap anywhere on this page once so that it can sound the buzzer."
+
+INNER = "inner"
+"""The path of the app's own page under the outer page (Community Cloud's is "~/+")."""
+
+# Community Cloud's outer page in small, as its scripts were read and seen to act on 2026-12-22: the app in a frame of the
+# same site; asked about again when the browser says it is online, the window gets the focus or the tab is shown, unless it
+# is offline; the frame taken away if that fails, and laid out afresh by a later try. ``taken`` and ``asked`` count.
+OUTER_HTML = """<!DOCTYPE html><title>outer</title><body style="margin:0"><div id="app"></div><script>
+let online = true;
+window.taken = 0; window.asked = 0;
+const app = document.getElementById("app");
+window.lay = () => { if (!app.querySelector("iframe")) app.innerHTML = '<iframe title="streamlitApp" src="/INNER/' + location.search + '" style="border:0;width:100vw;height:100vh"></iframe>'; };
+window.takeAway = () => { window.taken++; app.innerHTML = "<h1>Huh. This isn't supposed to happen.</h1>"; };
+const ask = async () => {
+  if (!online || document.visibilityState === "hidden") return;
+  window.asked++;
+  try { await fetch("/INNER/_stcore/health?outer", { cache: "no-store" }); window.lay(); }
+  catch (error) { if (app.querySelector("iframe")) window.takeAway(); setTimeout(ask, 3000); }
+};
+window.addEventListener("online", () => { online = true; ask(); });
+window.addEventListener("offline", () => { online = false; });
+window.addEventListener("focus", ask);
+document.addEventListener("visibilitychange", ask);
+window.lay();
+</script>""".replace("INNER", INNER)
 
 
 class Relay:
     """A port of its own that carries bytes to the server and back, until told not to."""
 
-    def __init__(self, server_port: int) -> None:
+    def __init__(self, server_port: int, outer: bool = False) -> None:
         self.server_port = server_port
+        self.outer = outer
         self.mode = "open"
         self.port = free_port()
         self.pairs: list[tuple[socket.socket, socket.socket]] = []
@@ -86,8 +118,20 @@ class Relay:
                 self.pairs.append((near, far))
             threading.Thread(target=self._carry, args=(near, far), daemon=True).start()
 
+    def _outer_served(self, near: socket.socket) -> bool:
+        """The outer page itself, for a request of "/": the server knows nothing of it."""
+        asks = near.recv(6, socket.MSG_PEEK)
+        if asks[:5] != b"GET /" or asks[5:6] not in (b" ", b"?"):
+            return False
+        near.recv(65536)
+        body = OUTER_HTML.encode()
+        near.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+        return True
+
     def _carry(self, near: socket.socket, far: socket.socket) -> None:
         try:
+            if self.outer and self._outer_served(near):
+                return
             while True:
                 if self.mode == "stall":
                     time.sleep(0.05)
@@ -128,12 +172,12 @@ class Relay:
         self.cut("off")
 
 
-def start_server() -> tuple[subprocess.Popen, int]:
+def start_server(path: str = "") -> tuple[subprocess.Popen, int]:
     port = free_port()
     env = dict(os.environ, SPEAKERTIME_REMEMBER=str(Path(tempfile.mkdtemp()) / "remembered.json"))
     server = subprocess.Popen(
         [sys.executable, "-m", "streamlit", "run", "streamlit_app.py", "--server.port", str(port), "--server.headless", "true",
-         "--server.disconnectedSessionTTL", str(FORGOTTEN_S)],
+         "--server.disconnectedSessionTTL", str(FORGOTTEN_S), "--server.baseUrlPath", path],
         cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     for _ in range(120):
@@ -168,10 +212,39 @@ class Case:
         page.wait_for_timeout(1000)
         return page, relay
 
+    def framed(self, sid: str, create: bool, link: bool = False, **options) -> tuple[Page, Frame, Relay]:
+        """The outer page and the app's in it, in the session: by the buttons, or by a link and never clicked."""
+        relay = Relay(self.port, outer=True)
+        self.relays.append(relay)
+        outer = self.browser.new_context(**({"viewport": {"width": 800, "height": 1300}} | options)).new_page()
+        outer.on("pageerror", lambda error: self.errors.append(str(error)))
+        outer.goto(relay.url + (f"?session={sid}" if link else ""))
+        if link:
+            return outer, outer.frames[-1], relay
+        page = inner(outer)
+        id_box(page).wait_for(timeout=30000)
+        page.wait_for_timeout(1000)
+        id_box(page).fill(sid)
+        button(page, "Create New Session" if create else "Connect to Session").click()
+        page.get_by_text("You are the host." if create else "You are viewing it.").wait_for(timeout=15000)
+        page.wait_for_timeout(1000)
+        return outer, page, relay
+
     def close(self) -> None:
         self.browser.close()
         for relay in self.relays:
             relay.close()
+
+
+def inner(outer: Page) -> Frame:
+    """The app's page in the outer page, once it is there."""
+    end = time.monotonic() + RETURN_S
+    while time.monotonic() < end:
+        for frame in outer.frames:
+            if f"/{INNER}/" in frame.url:
+                return frame
+        outer.wait_for_timeout(100)
+    raise TimeoutError("no app in the outer page")
 
 
 def seconds(text: str) -> int:
@@ -437,7 +510,106 @@ def taken(case: Case) -> None:
     ok("taken: both pages agree", abs(elapsed(host) - elapsed(watcher)) <= 1, [elapsed(host), elapsed(watcher)])
 
 
-CASES = {"short": short, "stall": stall, "forgotten": forgotten, "speaker": speaker, "viewers": viewers, "asleep": asleep, "taken": taken}
+def outer(case: Case) -> None:
+    """A phone without WiFi for a few seconds, that says it is online before its network works: the outer page does not take the app away."""
+    above, host, relay = case.framed("OUTER", True)
+    watcher = case.framed("OUTER", False)[1]
+    press(host, "Start")
+    host.wait_for_timeout(2500)
+    asked = above.evaluate("() => { const was = window.asked; window.dispatchEvent(new Event('focus')); return was; }")
+    ok("outer: with the network working, the outer page hears of the focus at once", until(lambda: above.evaluate("() => window.asked"), lambda v: v == asked + 1, 2))
+    above.evaluate("() => { document.querySelector('iframe').contentWindow.mark = 1; }")
+    above.context.set_offline(True)
+    relay.cut("off")
+    host.wait_for_timeout(1500)
+    at_press = elapsed(host)
+    ok("outer: cut off, Stop can be pressed", press(host, "Stop"))
+    above.context.set_offline(False)
+    above.evaluate("() => { window.dispatchEvent(new Event('focus')); }")
+    host.wait_for_timeout(4000)
+    ok("outer: online too early, and come back to: the app still there", above.evaluate("() => window.taken") == 0, above.evaluate("() => document.body.innerText.slice(0, 80)"))
+    relay.restore()
+    ok("outer: the network back, the outer page hears that it is", until(lambda: above.evaluate("() => window.asked"), lambda v: v > asked + 1, 10))
+    ok("outer: the same page throughout, never laid out afresh",
+       above.evaluate("() => [window.taken, document.querySelector('iframe')?.contentWindow.mark]") == [0, 1])
+    ok("outer: the Stop taken on the return", until(lambda: watcher.evaluate("() => window.speakerTime.base.running"), lambda v: v is False, RETURN_S))
+    ok("outer: as of its press", abs(elapsed(watcher) - at_press) <= 1, [at_press, elapsed(watcher)])
+
+
+def removed(case: Case) -> None:
+    """The app taken away by the outer page all the same, with commands not yet sent: they outlast it, and so does Leave Session."""
+    above, host, relay = case.framed("REMOVED", True)
+    watcher = case.framed("REMOVED", False)[1]
+    press(host, "Start")
+    host.wait_for_timeout(2500)
+    relay.cut("off")
+    host.wait_for_timeout(1000)
+    at_press = elapsed(host)
+    ok("removed: Stop and a Time Limit given while cut off", press(host, "Stop") and enter_limit(host, "41"))
+    host.wait_for_timeout(300)
+    above.evaluate("() => window.takeAway()")
+    above.wait_for_timeout(5000)
+    relay.restore()
+    above.evaluate("() => window.lay()")
+    host = inner(above)
+    host.get_by_text("You are the host.").wait_for(timeout=RETURN_S * 1000)
+    ok("removed: laid out afresh, the Stop reaches the viewer", until(lambda: watcher.evaluate("() => window.speakerTime.base.running"), lambda v: v is False, 10))
+    watcher.wait_for_timeout(1500)
+    ok("removed: as of its press, on both pages", abs(elapsed(watcher) - at_press) <= 1 and elapsed(host) == elapsed(watcher), [at_press, elapsed(host), elapsed(watcher)])
+    ok("removed: the Time Limit too, in the box as well", (figures(watcher)["limit"], limit_box(host).input_value()) == ("41:00", "41.0"),
+       [figures(watcher)["limit"], limit_box(host).input_value()])
+    ok("removed: nothing kept once it is done", host.evaluate("() => sessionStorage.getItem('speakertime_kept')") is None)
+    press(host, "Restart")
+    ok("removed: commands afterwards as before", until(lambda: running(watcher), bool, 6))
+    relay.cut("off")
+    until(lambda: host.evaluate("() => window.speakerTime.away"), bool, 10)
+    press(host, "Leave Session")
+    above.evaluate("() => window.takeAway()")
+    relay.restore()
+    above.evaluate("() => window.lay()")
+    ok("removed: Leave Session pressed while cut off: left on the return",
+       until(lambda: button(inner(above), "Connect to Session").count(), lambda v: v == 1, RETURN_S))
+
+
+def sound(case: Case) -> None:
+    """The host's Buzzer on viewers' pages in an outer page: one laid out afresh sounds on the click it had before; one never clicked says so, to be read."""
+    host = case.framed("SOUND", True)[1]
+    above, viewer, _ = case.framed("SOUND", False)
+    linked = case.framed("SOUND", False, link=True, viewport={"width": 1280, "height": 600})[0]
+    ready = "document.querySelector('iframe').contentWindow.speakerTime.audio?.state ?? null"
+    seen = """(() => { const w = document.querySelector('iframe').contentWindow, note = w.document.querySelector('.speakertime-click-first');
+      if (note === null || w.getComputedStyle(note).display === 'none') return null;
+      const range = w.document.createRange(); range.selectNodeContents(note); const box = range.getClientRects()[0];
+      return [note.textContent, Math.round(box.height), w.getComputedStyle(note).fontWeight, box.bottom < w.innerHeight]; })()"""
+    ask, ask_linked = quiet(above), quiet(linked)
+    ok("sound: a viewer who pressed Connect to Session can sound, and is not asked for a click",
+       until(lambda: (ask(ready), ask(seen)), lambda v: v == ("running", None), 5), [ask(ready), ask(seen)])
+    until(lambda: ask_linked(seen), bool, 15)
+    note = ask_linked(seen) or [None, 0, "0", False]
+    ok("sound: a viewer from a link, never clicked: asked for a click, large enough to read, bold, in view",
+       note[0] == CLICK_FIRST and note[1] >= 14 and int(note[2]) >= 700 and note[3], note)
+    ask("(document.querySelector('iframe').remove(), window.lay(), 1)")
+    until(lambda: ask("document.querySelector('iframe').contentWindow.speakerTime.host"), lambda v: v is False, RETURN_S)
+    ok("sound: laid out afresh, and not clicked since: it can sound all the same",
+       until(lambda: (ask(ready), ask(seen)), lambda v: v == ("running", None), 6), [ask(ready), ask(seen)])
+    box = host.locator("button.buzzer").bounding_box()
+    mouse = host.page.mouse
+    mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    mouse.down()
+    sounding = "document.querySelector('iframe').contentWindow.speakerTime.tone !== null"
+    ok("sound: Buzz held: it sounds there, and not on the page never clicked", until(lambda: (ask(sounding), ask_linked(sounding)), lambda v: v == (True, False), 5))
+    linked.touchscreen.tap(200, 300) if linked.evaluate("() => 'ontouchstart' in window") else linked.mouse.click(200, 300)
+    ok("sound: that page clicked while Buzz is held: it sounds at once, and asks no more",
+       until(lambda: (ask_linked(sounding), ask_linked(seen)), lambda v: v == (True, None), 3), [ask_linked(ready), ask_linked(seen)])
+    ask_linked("(document.querySelector('iframe').contentWindow.speakerTime.audio.suspend(), 1)")
+    ok("sound: stopped by the browser, it is started again", until(lambda: ask_linked(ready), lambda v: v == "suspended", 2) and until(lambda: ask_linked(ready), lambda v: v == "running", 5))
+    mouse.up()
+    ok("sound: let go: silent on both", until(lambda: (ask(sounding), ask_linked(sounding)), lambda v: v == (False, False), 5))
+
+
+CASES = {"short": short, "stall": stall, "forgotten": forgotten, "speaker": speaker, "viewers": viewers, "asleep": asleep, "taken": taken,
+         "outer": outer, "removed": removed, "sound": sound}
+FRAMED = ("outer", "removed", "sound")
 
 
 def run_case(name: str, launch: dict, server_port: int) -> None:
@@ -472,7 +644,7 @@ def main() -> int:
             if case.returncode != 0:
                 FAILURES.append(name)
     else:
-        server, port = start_server()
+        server, port = start_server(INNER if names[0] in FRAMED else "")
         try:
             run_case(names[0], launch, port)
         finally:
