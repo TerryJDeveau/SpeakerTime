@@ -172,7 +172,9 @@ connected."). A viewer's says "The host is connected.", or, with others there
   (v1.24).
 
 **If the host's window closes** or loses its connection, the session keeps
-running as if nothing happened. After about 10 seconds every viewer is offered
+running as if nothing happened. After about 10 seconds (2 minutes, if the host
+is on a phone and has only opened another app or locked its screen, v1.25: a
+phone pauses the page then, and its connection closes) every viewer is offered
 **Assume Host Role?** (Yes or No). The offer stays up until a host connects,
 even after a No.
 
