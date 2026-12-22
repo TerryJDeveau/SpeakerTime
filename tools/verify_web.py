@@ -335,7 +335,15 @@ def main() -> int:
     v1 = linked({"session": "rowcheck"}, sent(browser="browserL2"))
     check("a viewer: Leave Session and no Copy Link", [b_.label for b_ in v1.button], ["Leave Session"])
 
-    for at_ in (a, b, b2, c, d, e, legacy, other, f, g, w, hst, t, r, s, l1, l2, l3, l4, l5, l6, h1, v1):
+    # Who is connected, on a viewer's page (Terry, 2026-12-22).
+    check("the only viewer's line, and with others",
+          [web._connected_text(n) for n in (0, 1, 4)],
+          ["The host is connected.", "The host and 1 other viewer are connected.", "The host and 4 other viewers are connected."])
+    v2 = linked({"session": "rowcheck"}, sent(browser="browserL3"))
+    v1.run()
+    check("two viewers: each reads of the other", ["The host and 1 other viewer are connected." in texts(p) for p in (v1, v2)], [True, True])
+
+    for at_ in (v2, a, b, b2, c, d, e, legacy, other, f, g, w, hst, t, r, s, l1, l2, l3, l4, l5, l6, h1, v1):
         check("no exception", [x.value for x in at_.exception], [])
 
     for failure in FAILURES:

@@ -2535,7 +2535,7 @@ def _live(sid: str, role: str) -> None:
         viewers = "1 viewer" if shown.viewers == 1 else f"{shown.viewers} viewers"
         st.caption(f"{viewers} connected.")
     elif shown.hosted:
-        st.caption("The host is connected.")
+        st.caption(_connected_text(shown.viewers - 1))
     else:
         declined = sid in state.get(_DECLINED, set())
         st.warning(
@@ -2545,6 +2545,13 @@ def _live(sid: str, role: str) -> None:
         row = st.container(horizontal=True)
         row.button("Yes", key="assume_yes", on_click=_assume_host, type="primary")
         row.button("No", key="assume_no", on_click=_decline_host, disabled=declined)
+
+
+def _connected_text(others: int) -> str:
+    """A viewer's line while a host is connected, with how many other viewers are (Terry, 2026-12-22)."""
+    if others < 1:
+        return "The host is connected."
+    return f"The host and {others} other viewer{'s are' if others > 1 else ' are'} connected."
 
 
 def _markdown_text(text: str) -> str:
