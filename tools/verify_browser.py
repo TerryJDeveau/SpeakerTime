@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from pathlib import Path
 
 from PIL import Image  # Streamlit needs it, so it is there
@@ -167,8 +168,18 @@ def ok(what: str, condition: bool, detail: object = None) -> None:
         FAILURES.append(what)
 
 
+def there(read) -> object:
+    """``read()`` once it is not None, or None after 3 s: a whole run of the page takes the clock off it for a moment (longer on a busy machine)."""
+    end = time.monotonic() + 3.0
+    while True:
+        value = read()
+        if value is not None or time.monotonic() > end:
+            return value
+        time.sleep(0.05)
+
+
 def clock(page: Page) -> dict | None:
-    return page.evaluate(_CLOCK_TEXTS)
+    return there(lambda: page.evaluate(_CLOCK_TEXTS))
 
 
 def id_box(page: Page):
@@ -383,7 +394,7 @@ def first_pages(browser, errors: list[str], shot) -> None:
     ok("back by Connect to Session, nobody hosting: a viewer, offered the role", "You are the host." not in main_text(c))
     button(c, "Yes").click()
     c.get_by_text("You are the host.").wait_for(timeout=8000)
-    ok("its own Yes: the host again, its cookie holding the new key", "TALK1" in held(), held())
+    ok("its own Yes: the host again, its cookie holding the new key", settled(lambda: "TALK1" in held(), True, 3.0) is True, held())
 
     # 10. The pop-out: a window of its own, ticking, following a Stop.
     button(c, "Start").click()
@@ -453,7 +464,8 @@ def run(url: str, launch: dict, shots: Path | None, sections: list[str]) -> None
             try:
                 section(browser, errors) if name in WITHOUT_SHOTS else section(browser, errors, shot)
             except Exception as error:  # noqa: BLE001 - a section that stops is a failure, and the others go on
-                ok(f"{name} ran to its end", False, f"{type(error).__name__}: {str(error)[:300]}")
+                lines = [frame.lineno for frame in traceback.extract_tb(error.__traceback__) if frame.filename == __file__]
+                ok(f"{name} ran to its end", False, f"{type(error).__name__}, by lines {lines}: {str(error)[:300]}")
             print(f"     {name}: {time.monotonic() - began:.0f} s")
         ok("no script errors on any page", not errors, errors)
         browser.close()
